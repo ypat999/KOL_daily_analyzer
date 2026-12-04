@@ -119,10 +119,11 @@ def classify_action(action_text):
 
 def _window_from_cond_text(text):
     """从条件文本识别时间窗"""
+    # “开盘30分钟/前30分钟/半小时”是 9:30-10:00，须先于“开盘”泛匹配判断
+    if re.search(r"(开盘|前|竞价后)?\s*(30\s*分钟|半小时)", text):
+        return "9:30-10:00"
     if re.search(r"开盘|高开|低开", text):
         return "9:25-9:45"
-    if re.search(r"前30分钟", text):
-        return "9:30-10:00"
     if re.search(r"半日", text):
         return "half"
     if re.search(r"尾盘", text):
@@ -249,12 +250,14 @@ def _parse_single_cond(p, cond_text):
         ratio = 1 - float(m.group(2)) / 100
         return {"type": "amount_ratio_le", "ratio": ratio, "kind": "market"}
 
-    # 连续N日成交额
-    m = re.search(r"连续\s*(\d+)\s*日.*?成交额.*?[<≤]\s*([\d.]+)\s*万亿?", p)
-    if m:
+    # 连续N日成交额（成交额可能写在“连续”之前，如“两市成交额连续2个交易日<1.5万亿”）
+    m = re.search(r"连续\s*(\d+)\s*(?:个)?\s*(?:交易日|日)", p)
+    if m and ("成交额" in p or "量能" in p):
         days = int(m.group(1))
-        amount = _num(m.group(2)) * 10000 if "万亿" in m.group(0) else _num(m.group(2))
-        return {"type": "consecutive_amount_le", "amount": amount, "days": days, "kind": "market"}
+        am = re.search(r"[<≤]\s*([\d.]+)\s*(万亿|亿)?", p)
+        if am:
+            amount = float(am.group(1)) * (10000 if am.group(2) == "万亿" else 1)
+            return {"type": "consecutive_amount_le", "amount": amount, "days": days, "kind": "market"}
 
     # 半日成交额
     if "半日" in p and ("成交额" in p or "成交" in p):

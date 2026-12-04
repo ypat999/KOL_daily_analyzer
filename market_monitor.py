@@ -132,6 +132,12 @@ CONDITION_TYPES = {
     "count_of": {"params": ["conditions", "min_count"], "need": "sub"},
 }
 
+# 累计成交额的“≤”类条件：成交额是全天/窗口内逐秒累加的，窗口没走完前一定偏小，
+# 提前判定必然误报（如 9:28 拿 3000 亿门槛去比刚开盘的累计量）。
+# 这类条件只在 window 结束时刻之后才评估，并保留一小段补报余量。
+CUMULATIVE_AMOUNT_LE_TYPES = ("amount_le", "amount_ratio_le")
+WINDOW_END_GRACE_MIN = 30
+
 
 # ============================================================
 # 小工具
@@ -1199,8 +1205,17 @@ def run(params, cfg, args):
             if ctype not in CONDITION_TYPES:
                 continue
             # 时间窗过滤（时间类条件不受 window 限制，once 控制）
-            if ctype not in ("at_open", "at_time", "at_close") and not in_window(now_dt, alert.get("window", "intraday")):
-                continue
+            if ctype not in ("at_open", "at_time", "at_close"):
+                window = alert.get("window", "intraday")
+                if ctype in CUMULATIVE_AMOUNT_LE_TYPES:
+                    # 累计成交额“≤”类：等窗口走完再判定，避免刚开盘就误报缩量
+                    _, w_end = window_range(window)
+                    if m < w_end:
+                        continue
+                    if m > w_end + WINDOW_END_GRACE_MIN:
+                        continue
+                elif not in_window(now_dt, window):
+                    continue
             # once 去重
             if alert.get("once", False) and aid in fired:
                 continue

@@ -168,13 +168,47 @@ def login_and_save_cookie(driver):
         print(f"登录失败: {str(e)}")
         return False
 
+WEIBO_LOGIN_REQUIRED_HINTS = (
+    "前方有点拥堵",
+    "请登录后使用",
+    "请先登录",
+    "passport-login",
+)
+
+def _weibo_login_ready(driver):
+    """判定微博是否真的登录成功：cookie 存在且当前页面不再是登录/限流页。
+
+    仅检查 cookie 是否存在不够——失效的旧 cookie 仍在浏览器里，
+    会让程序在用户尚未登录时误判为已登录。
+    """
+    if not _has_weibo_login_cookie(driver):
+        return False
+    try:
+        page_source = driver.page_source
+        current_url = driver.current_url
+    except Exception:
+        return False
+    if "weibo.com/login" in current_url.lower() or "passport.weibo.com" in current_url.lower():
+        return False
+    return not any(hint in page_source for hint in WEIBO_LOGIN_REQUIRED_HINTS)
+
 def perform_manual_login(driver):
     """执行手动登录流程（浏览器内登录，程序自动检测登录态，无需在终端按 Enter）"""
+    driver.get(WEIBO_URL)
+    # 清除浏览器中残留的失效cookie，避免未登录就被判定为已登录
+    try:
+        for cookie in driver.get_cookies():
+            try:
+                driver.delete_cookie(cookie["name"])
+            except Exception:
+                pass
+    except Exception:
+        pass
     driver.get(WEIBO_URL)
     print("\n" + "="*50)
     print("请在浏览器中手动登录微博，程序会自动检测登录状态…")
     print("="*50 + "\n")
-    if not wait_for_manual_login(driver, lambda: _has_weibo_login_cookie(driver), "微博"):
+    if not wait_for_manual_login(driver, lambda: _weibo_login_ready(driver), "微博"):
         return False
 
     time.sleep(2)
