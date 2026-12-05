@@ -174,20 +174,26 @@ class KOLAnalyzer:
             combined_content += f"=== 博主历史预测命中率 ===\n{backtest_summary}\n\n"
             print("已注入博主回测命中率到合并prompt")
         
-        # 生成昨日预测复盘
-        yesterday_review = timed("昨日预测复盘", generate_yesterday_review, self.current_date)
-        if yesterday_review:
-            combined_content += f"=== 昨日预测复盘 ===\n{yesterday_review}\n\n"
-            print("已注入昨日预测复盘到合并prompt")
+        # 生成昨日预测复盘；行情/统计属于附属信息，失败不得阻断主建议。
+        try:
+            yesterday_review = timed("昨日预测复盘", generate_yesterday_review, self.current_date)
+            if yesterday_review:
+                combined_content += f"=== 昨日预测复盘 ===\n{yesterday_review}\n\n"
+                print("已注入昨日预测复盘到合并prompt")
+        except Exception as e:
+            print(f"昨日预测复盘失败（不影响主流程）: {e}")
         
         # 市场宽度分析
         try:
-            market_breadth_report = timed("市场宽度分析", run_market_breadth_analysis)
+            market_breadth_report, market_snapshot = timed(
+                "市场宽度分析", run_market_breadth_analysis, return_snapshot=True
+            )
             if market_breadth_report:
                 combined_content += f"=== 市场宽度分析 ===\n{market_breadth_report}\n\n"
                 print("已注入市场宽度分析到合并prompt")
                 # 缓存供 build_chat_context 复用，避免推送后重复计算
                 self._market_breadth_report = market_breadth_report
+                self._market_breadth_snapshot = market_snapshot
         except Exception as e:
             print(f"市场宽度分析失败（不影响主流程）: {e}")
         
@@ -430,21 +436,17 @@ class KOLAnalyzer:
             
             # 记录信号事件到知识库（用于长期胜率统计）
             try:
-                # 从综合建议中提取最终方向
-                advice_direction = "neutral"
-                if "做多" in merged_advice or "看多" in merged_advice or "Go" in merged_advice:
-                    advice_direction = "bullish"
-                elif "做空" in merged_advice or "看空" in merged_advice or "No-Go" in merged_advice:
-                    advice_direction = "bearish"
-                
-                # 加载KOL预测用于共识统计
                 from prediction_recorder import load_predictions
+                from signal_knowledge_base import parse_market_advice_direction
+
+                market_direction = parse_market_advice_direction(merged_advice)
                 kol_preds = load_predictions(self.archive_folder)
-                
-                # 提取市场宽度数据（简化版，从报告文本无法还原，用None）
+                market_snapshot = getattr(self, "_market_breadth_snapshot", None)
+
                 with stage("知识库-记录信号事件"):
                     record_signals_from_analysis(
-                        momentum_results, kol_preds, None, advice_direction
+                        momentum_results, kol_preds, market_snapshot,
+                        market_advice_direction=market_direction,
                     )
             except Exception as e:
                 print(f"记录信号事件到知识库失败（不影响主流程）: {e}")

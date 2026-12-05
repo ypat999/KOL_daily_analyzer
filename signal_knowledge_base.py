@@ -31,28 +31,25 @@
 """
 
 import json
+import math
 import os
+import re
+import tempfile
 from datetime import datetime, timedelta
 
 from market_symbols import normalize
+from prediction_recorder import normalize_prediction
 
 
 KB_FILE = os.path.join("state", "signal_kb.jsonl")
 
 
-def record_signal_event(date_str, target, target_type, code, signals, advice_direction):
-    """记录一个信号事件
-    
-    Args:
-        date_str: 日期 'YYYY-MM-DD'
-        target: 标的名称
-        target_type: index/sector/stock
-        code: 标的代码
-        signals: 信号字典，包含 momentum/kol_consensus/market_env
-        advice_direction: 最终建议方向 bullish/bearish/neutral
-    
-    Returns:
-        bool: 是否记录成功
+def record_signal_event(date_str, target, target_type, code, signals, advice_direction,
+                        market_advice_direction=None):
+    """记录一个信号事件。
+
+    advice_direction 是标的级方向；market_advice_direction 单独保存整篇计划方向。
+    旧调用不传市场方向时保持 None，不反向填充为个股建议。
     """
     code = normalize(code, target_type if target_type in ("index", "stock") else None) or code
     event = {
@@ -61,7 +58,10 @@ def record_signal_event(date_str, target, target_type, code, signals, advice_dir
         "target_type": target_type,
         "code": code,
         "signals": signals,
-        "advice_direction": advice_direction,
+        "advice_direction": advice_direction if advice_direction in (
+            "bullish", "bearish", "neutral", "mixed", "unknown") else "unknown",
+        "market_advice_direction": market_advice_direction,
+        "schema_version": 2,
         "actual_return_1d": None,
         "actual_return_5d": None,
         "is_correct_1d": None,
@@ -78,6 +78,25 @@ def record_signal_event(date_str, target, target_type, code, signals, advice_dir
         return False
 
 
+def _valid_kb_event(event):
+    if not isinstance(event, dict):
+        return False
+    for field in ("date", "target", "target_type", "code", "advice_direction", "record_time"):
+        if isinstance(event.get(field), (list, dict, tuple, set)):
+            return False
+    return True
+
+
+def _event_date(event):
+    value = event.get("date")
+    if not isinstance(value, str):
+        return ""
+    try:
+        return datetime.strptime(value[:10], "%Y-%m-%d").strftime("%Y-%m-%d")
+    except ValueError:
+        return ""
+
+
 def load_all_events():
     """加载所有信号事件
     
@@ -88,18 +107,40 @@ def load_all_events():
         return []
     
     events = []
+    invalid_lines = []
+    encoding_error = False
     try:
-        with open(KB_FILE, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    try:
-                        events.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        continue
+        # 先完整解码再解析；UnicodeDecodeError 时不能只保留已读前缀后重写。
+        with open(KB_FILE, "rb") as f:
+            text = f.read().decode("utf-8")
+        for line_no, line in enumerate(text.splitlines(), 1):
+            raw = line.strip()
+            if not raw:
+                continue
+            try:
+                event = json.loads(raw)
+                if not _valid_kb_event(event):
+                    raise ValueError("event has invalid scalar fields")
+                events.append(event)
+            except (json.JSONDecodeError, ValueError):
+                invalid_lines.append(line_no)
+    except UnicodeDecodeError as e:
+        encoding_error = True
+        print(f"信号知识库不是有效 UTF-8，禁止回填重写: {e}")
     except Exception as e:
         print(f"加载信号知识库失败: {e}")
-    
+        encoding_error = True
+
+    if invalid_lines or encoding_error:
+        # 不静默丢弃坏行；回填需要原子重写时必须先拒绝，由人工修复。
+        if invalid_lines:
+            print(f"警告: 信号知识库有 {len(invalid_lines)} 行无法解析: {invalid_lines[:10]}")
+        for event in events:
+            event["_kb_has_invalid_lines"] = True
+        if encoding_error:
+            # 即使解码失败没有已解析事件，也给调用方一个明确的阻断标记。
+            events.append({"_kb_has_invalid_lines": True, "_kb_unreadable": True})
+
     return events
 
 
@@ -118,6 +159,9 @@ def update_signal_outcomes():
     events = load_all_events()
     if not events:
         return 0
+    if any(event.get("_kb_has_invalid_lines") for event in events):
+        print("知识库存在无法解析的原始行，已禁止回填重写；请先备份并人工修复这些行。")
+        return 0
 
     # 延迟导入避免循环依赖
     from backtest_analyzer import get_actual_performance
@@ -131,11 +175,16 @@ def update_signal_outcomes():
         except Exception:
             return 0
 
-    # 仅处理未回填且已过 1 天（否则 1d/5d 都算不了，无需抓行情）的标的类事件
-    pending = [e for e in events
-               if e.get("is_correct_5d") is None
-               and e.get("target") and e.get("target_type") in ("index", "stock")
-               and _days_since(e.get("date", "")) >= 1]
+    # 按实际收益字段判断待办；unknown 没有对错标签，但收益仍需回填一次。
+    pending = []
+    for event in events:
+        if not (event.get("target") and event.get("target_type") in ("index", "stock")):
+            continue
+        days = _days_since(event.get("date", ""))
+        needs_1d = event.get("actual_return_1d") is None and days >= 1
+        needs_5d = event.get("actual_return_5d") is None and days >= 5
+        if needs_1d or needs_5d:
+            pending.append(event)
     if not pending:
         print("没有待回填的历史信号事件")
         return 0
@@ -151,55 +200,295 @@ def update_signal_outcomes():
         days_since = _days_since(pred_date)
         r1 = r5 = None
 
-        # 计算1日收益
-        if days_since >= 1:
+        # 计算1日收益（已成功回填的不重复请求）
+        if days_since >= 1 and event.get("actual_return_1d") is None:
             actual_1d = get_actual_performance(target, target_type, pred_date,
                                                horizon=1, code=code)
             if actual_1d:
                 event["actual_return_1d"] = actual_1d["return_pct"]
-                event["is_correct_1d"] = _check_correct(event["advice_direction"], actual_1d["return_pct"])
+                event["is_correct_1d"] = _check_correct(event.get("advice_direction"), actual_1d["return_pct"])
                 r1 = actual_1d["return_pct"]
 
         # 计算5日收益
-        if days_since >= 5:
+        if days_since >= 5 and event.get("actual_return_5d") is None:
             actual_5d = get_actual_performance(target, target_type, pred_date,
                                                horizon=5, code=code)
             if actual_5d:
                 event["actual_return_5d"] = actual_5d["return_pct"]
-                event["is_correct_5d"] = _check_correct(event["advice_direction"], actual_5d["return_pct"])
+                event["is_correct_5d"] = _check_correct(event.get("advice_direction"), actual_5d["return_pct"])
                 r5 = actual_5d["return_pct"]
 
-        if event["is_correct_1d"] is not None or event["is_correct_5d"] is not None:
+        if r1 is not None or r5 is not None:
             updated += 1
 
         print(f"  [{i}/{len(pending)}] {pred_date} {target_type}:{target}({code or '—'}) "
               f"1d={f'{r1:+.2f}%' if r1 is not None else '—'} "
               f"5d={f'{r5:+.2f}%' if r5 is not None else '—'}")
 
-    # 重写文件
+    # 原子重写 JSONL，避免回填中断损坏全部历史事件。
     if updated > 0:
+        tmp_path = None
         try:
-            with open(KB_FILE, "w", encoding="utf-8") as f:
+            directory = os.path.dirname(os.path.abspath(KB_FILE)) or "."
+            os.makedirs(directory, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(prefix=".signal_kb_", suffix=".tmp", dir=directory)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 for event in events:
                     f.write(json.dumps(event, ensure_ascii=False) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, KB_FILE)
             print(f"已更新 {updated} 条信号事件的实际收益（总耗时 {_tm.time() - t_start:.0f}s）")
         except Exception as e:
             print(f"保存信号知识库失败: {e}")
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
     else:
         print(f"没有可判定的收益结果（总耗时 {_tm.time() - t_start:.0f}s）")
 
     return updated
 
 
+def _finite_number(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(value, bool) or not math.isfinite(number):
+        return None
+    return number
+
+
 def _check_correct(advice_direction, actual_return):
-    """判断预测是否正确"""
-    if advice_direction == "bullish" and actual_return > 0:
-        return True
-    elif advice_direction == "bearish" and actual_return < 0:
-        return True
-    elif advice_direction == "neutral" and abs(actual_return) < 1:
-        return True
-    return False
+    """白名单方向才产生布尔对错；None/unknown/mixed 均不进入胜率分母。"""
+    if advice_direction == "bullish":
+        return actual_return > 0
+    if advice_direction == "bearish":
+        return actual_return < 0
+    if advice_direction == "neutral":
+        return abs(actual_return) < 1
+    return None
+
+
+def parse_market_advice_direction(text):
+    """解析明确的当日总决策，避免复盘段落或结构 No-Go 覆盖整体方向。
+
+    优先报告开头的核心/总决策；只有开头缺失时才搜索“最终裁决/最终决策”。
+    无法确定时返回 unknown，不根据全文关键词猜测。
+    """
+    lines = str(text or "").splitlines()
+
+    def parse_line(line):
+        # 去掉 Markdown 强调符，保留原始中英文括号内容。
+        clean = line.replace("**", "").replace("__", "").strip()
+        # “总决策（Go/No-Go）”或“Go/No-Go（待选择）”都是未选择标题。
+        if re.search(r"No[-\s]?Go\s*/\s*Go|Go\s*/\s*No[-\s]?Go", clean, re.I):
+            return None
+        if "待选择" in clean:
+            return "pending"
+        # “若满足则Go，否则No-Go”是条件预案，不是已作出的总决策。
+        if re.search(r"(若|如果|假如|否则|前提是)", clean):
+            return None
+        payload = clean
+        colon = re.search(r"[:：]", clean)
+        if colon and any(key in clean[:colon.start()] for key in (
+            "一句话", "决策", "裁决", "结论"
+        )):
+            payload = clean[colon.end():]
+        match = re.search(r"(?<![A-Za-z])(No[-\s]?Go|Go)(?![A-Za-z])", payload, re.I)
+        if match:
+            normalized = re.sub(r"\s+", "-", match.group(1).lower())
+            return "bearish" if normalized in ("no-go", "nogo") else "bullish"
+        if any(word in payload for word in ("看空", "做空", "防守空仓", "全面回避")):
+            return "bearish"
+        if any(word in payload for word in ("看多", "做多", "结构性进攻", "条件式参与")):
+            return "bullish"
+        return None
+
+    decision_keys = ("一句话", "总决策", "核心裁决", "决策定位", "最终裁决",
+                     "最终决策", "Go/No-Go裁决")
+    for idx, line in enumerate(lines):
+        late_heading = bool(re.search(
+            r"^\s*#{0,6}\s*(?:最终)?(?:总决策|最终Go/No-Go裁决)", line
+        ))
+        if idx >= 12 and not late_heading and not any(
+            k in line for k in ("最终裁决", "最终决策")
+        ):
+            continue
+        if not any(key in line for key in decision_keys):
+            continue
+        # 复盘段常写“昨日/昨天总决策 No-Go”；若同句有明确“今日”，只看今日之后。
+        if re.search(r"(昨日|昨天|前日|上一交易日|上个交易日|此前|历史)", line):
+            today_matches = list(re.finditer(r"今日|今天|当日", line))
+            if today_matches:
+                line = line[today_matches[-1].start():]
+            else:
+                continue
+        direction = parse_line(line)
+        if direction == "pending":
+            continue
+        if direction:
+            return direction
+        # 兼容标题与明确结论分行；只向后看两行，不扫描整个正文。
+        for following in lines[idx + 1:idx + 3]:
+            if not following.strip() or following.lstrip().startswith("#"):
+                continue
+            direction = parse_line(following)
+            if direction == "pending":
+                break
+            if direction:
+                return direction
+            break
+    return "unknown"
+
+
+def _clean_name(value):
+    return re.sub(r"[\s\-—_（）()【】\[\]]", "", str(value or "")).upper()
+
+
+def _prediction_code(pred):
+    target_type = pred.get("target_type")
+    code = pred.get("code")
+    if code:
+        normalized = normalize(code, target_type if target_type in ("index", "stock") else None)
+        if normalized:
+            return normalized
+    match = re.search(r"(?<!\d)\d{6}(?!\d)", str(pred.get("target") or ""))
+    if match:
+        return normalize(match.group(0), target_type if target_type in ("index", "stock") else None)
+    return ""
+
+
+def _same_target(pred, target):
+    """代码优先；无有效代码时使用规范化名称，避免仅凭子串误匹配。"""
+    pred_type = pred.get("target_type")
+    target_type = target.get("target_type")
+    if pred_type and target_type and pred_type != target_type:
+        # 000001 可同时是上证指数与平安银行；板块也不能与个股混配。
+        return False
+    pred_code = _prediction_code(pred)
+    target_code = _prediction_code(target)
+    if pred_code and target_code:
+        return pred_code == target_code
+    # 双方都有代码且不同的时候，即使名称相同也不能回退匹配；
+    # 只有至少一方缺代码的旧记录，才允许精确名称匹配。
+    pred_name = _clean_name(pred.get("target"))
+    target_name = _clean_name(target.get("target"))
+    return bool(pred_name and target_name and pred_name == target_name)
+
+
+def _record_key(pred):
+    prediction_id = pred.get("prediction_id")
+    if prediction_id:
+        return str(prediction_id)
+    return "|".join([
+        str(pred.get("channel") or ""), str(pred.get("blogger") or ""),
+        str(pred.get("date") or ""), str(pred.get("target") or ""),
+        str(pred.get("direction") or ""), str(pred.get("reason") or ""),
+    ])
+
+
+def _source_votes(predictions, target=None):
+    """每个平台+作者只投一票；方向冲突的来源记为 mixed。"""
+    target_code = _prediction_code(target) if target is not None else ""
+    ambiguous_name = False
+    if target is not None:
+        target_name = _clean_name(target.get("target"))
+        same_name_codes = set()
+        for raw in predictions or []:
+            if not isinstance(raw, dict):
+                continue
+            candidate = normalize_prediction(raw)
+            if candidate.get("channel") == "merged" or candidate.get("intent") in ("recap", "mention"):
+                continue
+            if candidate.get("target_type") != target.get("target_type"):
+                continue
+            if _clean_name(candidate.get("target")) == target_name:
+                code = _prediction_code(candidate)
+                if code:
+                    same_name_codes.add(code)
+        if not target_code and len(same_name_codes) > 1:
+            return []
+        # 目标有代码时，其他同名代码证明名称回退有歧义；缺码名称票不得混入。
+        ambiguous_name = any(code != target_code for code in same_name_codes)
+
+    votes = {}
+    for raw in predictions or []:
+        if not isinstance(raw, dict):
+            continue
+        pred = normalize_prediction(raw)
+        if pred.get("channel") == "merged" or pred.get("intent") in ("recap", "mention"):
+            continue
+        if target is not None and not _same_target(pred, target):
+            continue
+        if target is not None and ambiguous_name and not _prediction_code(pred):
+            continue
+        source = (str(pred.get("channel") or ""), str(pred.get("blogger") or ""))
+        if not source[1]:
+            source = ("prediction", _record_key(pred))
+        vote = votes.setdefault(source, {
+            "channel": source[0], "blogger": source[1],
+            "directions": set(), "prediction_ids": set(),
+            "intent": pred.get("intent", "other"),
+            "horizon": pred.get("horizon", "unknown"),
+        })
+        vote["directions"].add(pred.get("direction", "unknown"))
+        if pred.get("prediction_id"):
+            vote["prediction_ids"].add(pred["prediction_id"])
+
+    result = []
+    for vote in votes.values():
+        directions = vote["directions"]
+        direction = next(iter(directions)) if len(directions) == 1 else "mixed"
+        result.append({
+            "channel": vote["channel"],
+            "blogger": vote["blogger"],
+            "direction": direction,
+            "directions": sorted(directions),
+            "prediction_ids": sorted(vote["prediction_ids"]),
+            "intent": vote["intent"],
+            "horizon": vote["horizon"],
+        })
+    return result
+
+
+def _consensus_from_votes(votes):
+    counts = {"bullish": 0, "bearish": 0, "neutral": 0}
+    mixed_count = 0
+    unknown_count = 0
+    for vote in votes:
+        if vote["direction"] in counts:
+            counts[vote["direction"]] += 1
+        elif vote["direction"] == "unknown":
+            unknown_count += 1
+        else:
+            mixed_count += 1
+    ranked = sorted(counts.items(), key=lambda item: item[1], reverse=True)
+    if ranked[0][1] == 0:
+        direction = "mixed" if mixed_count else "unknown"
+    elif ranked[0][1] > ranked[1][1]:
+        direction = ranked[0][0]
+    else:
+        direction = "mixed"
+    return direction, counts, mixed_count, unknown_count
+
+
+def build_target_consensus(target, predictions):
+    """返回该标的自己的来源计数，不再使用全市场观点计数。"""
+    sources = _source_votes(predictions, target=target)
+    direction, counts, mixed_count, unknown_count = _consensus_from_votes(sources)
+    return {
+        "direction": direction,
+        "counts": counts,
+        "mixed_source_count": mixed_count,
+        "unknown_source_count": unknown_count,
+        "source_count": len(sources),
+        "sources": sources,
+        "method": "one_vote_per_channel_author_v1",
+    }
 
 
 def get_signal_winrate_stats(signal_type=None, signal_value=None, lookback_days=90):
@@ -221,9 +510,9 @@ def get_signal_winrate_stats(signal_type=None, signal_value=None, lookback_days=
     
     matched = []
     for event in events:
-        if event.get("date", "") < cutoff_date:
+        if not _valid_kb_event(event) or _event_date(event) < cutoff_date:
             continue
-        
+
         if signal_type:
             # 解析嵌套key
             keys = signal_type.split(".")
@@ -240,27 +529,38 @@ def get_signal_winrate_stats(signal_type=None, signal_value=None, lookback_days=
             if signal_value is not None and str(value) != str(signal_value):
                 continue
         
-        # 只统计已回填1日收益的
-        if event.get("is_correct_1d") is not None:
+        # 只统计明确方向且有实际数值收益的事件；现场重算，不信任旧布尔标签。
+        if event.get("advice_direction") not in ("bullish", "bearish", "neutral"):
+            continue
+        return_1d = _finite_number(event.get("actual_return_1d"))
+        correct_1d = _check_correct(event["advice_direction"], return_1d) if return_1d is not None else None
+        if correct_1d is not None:
+            event["_correct_1d_current"] = correct_1d
             matched.append(event)
-    
+
     if not matched:
         return None
-    
-    correct_1d = sum(1 for e in matched if e["is_correct_1d"])
-    correct_5d = [e for e in matched if e.get("is_correct_5d") is not None]
-    correct_5d_count = sum(1 for e in correct_5d if e["is_correct_5d"])
-    
-    avg_return_1d = sum(e["actual_return_1d"] for e in matched) / len(matched)
-    avg_return_5d = sum(e["actual_return_5d"] for e in correct_5d) / len(correct_5d) if correct_5d else 0
-    
+
+    correct_1d_count = sum(1 for e in matched if e["_correct_1d_current"])
+    valid_5d = []
+    for event in matched:
+        return_5d = _finite_number(event.get("actual_return_5d"))
+        correct_5d = _check_correct(event["advice_direction"], return_5d) if return_5d is not None else None
+        if correct_5d is not None:
+            event["_correct_5d_current"] = correct_5d
+            valid_5d.append(event)
+
+    avg_return_1d = sum(_finite_number(e["actual_return_1d"]) for e in matched) / len(matched)
+    avg_return_5d = (sum(_finite_number(e["actual_return_5d"]) for e in valid_5d)
+                     / len(valid_5d) if valid_5d else None)
+
     return {
         "total_count": len(matched),
-        "winrate_1d": round(correct_1d / len(matched) * 100, 1),
-        "winrate_5d": round(correct_5d_count / len(correct_5d) * 100, 1) if correct_5d else None,
+        "winrate_1d": round(correct_1d_count / len(matched) * 100, 1),
+        "winrate_5d": round(sum(1 for e in valid_5d if e["_correct_5d_current"]) / len(valid_5d) * 100, 1) if valid_5d else None,
         "avg_return_1d": round(avg_return_1d, 2),
-        "avg_return_5d": round(avg_return_5d, 2) if correct_5d else None,
-        "sample_5d": len(correct_5d),
+        "avg_return_5d": round(avg_return_5d, 2) if avg_return_5d is not None else None,
+        "sample_5d": len(valid_5d),
     }
 
 
@@ -292,20 +592,32 @@ def format_kb_summary_for_prompt(lookback_days=90):
     
     # 2. 按建议方向统计
     for direction in ["bullish", "bearish", "neutral"]:
-        dir_events = [e for e in events if e.get("advice_direction") == direction 
-                     and e.get("is_correct_1d") is not None
-                     and e.get("date", "") >= (datetime.now() - timedelta(days=lookback_days)).strftime("%Y-%m-%d")]
+        dir_events = []
+        for event in events:
+            if not _valid_kb_event(event) or event.get("advice_direction") != direction:
+                continue
+            actual_return = _finite_number(event.get("actual_return_1d"))
+            correct = _check_correct(direction, actual_return) if actual_return is not None else None
+            if correct is None:
+                continue
+            if _event_date(event) >= (datetime.now() - timedelta(days=lookback_days)).strftime("%Y-%m-%d"):
+                event["_correct_1d_current"] = correct
+                dir_events.append(event)
         if dir_events:
-            correct = sum(1 for e in dir_events if e["is_correct_1d"])
+            correct = sum(1 for e in dir_events if e["_correct_1d_current"])
             winrate = correct / len(dir_events) * 100
             dir_label = {"bullish": "看多", "bearish": "看空", "neutral": "中性"}[direction]
             lines.append(f"  {dir_label}建议: 样本{len(dir_events)}条 | 1日胜率{winrate:.1f}%")
     
     # 3. 按突破信号统计
     breakout_signals = set()
-    for e in events:
-        bo = e.get("signals", {}).get("momentum", {}).get("breakout")
-        if bo:
+    for event in events:
+        if not _valid_kb_event(event):
+            continue
+        signals = event.get("signals")
+        momentum = signals.get("momentum") if isinstance(signals, dict) else None
+        bo = momentum.get("breakout") if isinstance(momentum, dict) else None
+        if isinstance(bo, (str, int, float)) and bo:
             breakout_signals.add(bo)
     
     for bo in list(breakout_signals)[:5]:
@@ -321,17 +633,35 @@ def format_kb_summary_for_prompt(lookback_days=90):
             lines.append(f"  KOL{dir_label}: 样本{stats['total_count']}条 | 1日胜率{stats['winrate_1d']}%")
     
     # 5. 按市场温度统计
-    temp_events = [e for e in events if e.get("signals", {}).get("market_env", {}).get("temperature") is not None
-                  and e.get("is_correct_1d") is not None
-                  and e.get("date", "") >= (datetime.now() - timedelta(days=lookback_days)).strftime("%Y-%m-%d")]
+    temp_events = []
+    for event in events:
+        if not _valid_kb_event(event):
+            continue
+        if event.get("advice_direction") not in ("bullish", "bearish", "neutral"):
+            continue
+        signals = event.get("signals")
+        market_env = signals.get("market_env") if isinstance(signals, dict) else None
+        if not isinstance(market_env, dict) or market_env.get("temperature") is None:
+            continue
+        temperature = _finite_number(market_env.get("temperature"))
+        actual_return = _finite_number(event.get("actual_return_1d"))
+        if temperature is None or actual_return is None:
+            continue
+        # 不信旧布尔标签，按当前白名单方向和实际收益重新判断。
+        event["_correct_1d_current"] = _check_correct(event["advice_direction"], actual_return)
+        event["_market_temperature"] = temperature
+        if event["_correct_1d_current"] is None:
+            continue
+        if _event_date(event) >= (datetime.now() - timedelta(days=lookback_days)).strftime("%Y-%m-%d"):
+            temp_events.append(event)
     if temp_events:
-        hot = [e for e in temp_events if e["signals"]["market_env"]["temperature"] >= 60]
-        cold = [e for e in temp_events if e["signals"]["market_env"]["temperature"] < 40]
+        hot = [e for e in temp_events if e["_market_temperature"] >= 60]
+        cold = [e for e in temp_events if e["_market_temperature"] < 40]
         if hot:
-            hot_correct = sum(1 for e in hot if e["is_correct_1d"])
+            hot_correct = sum(1 for e in hot if e["_correct_1d_current"])
             lines.append(f"  高温环境(>=60°): 样本{len(hot)}条 | 1日胜率{hot_correct/len(hot)*100:.1f}%")
         if cold:
-            cold_correct = sum(1 for e in cold if e["is_correct_1d"])
+            cold_correct = sum(1 for e in cold if e["_correct_1d_current"])
             lines.append(f"  低温环境(<40°): 样本{len(cold)}条 | 1日胜率{cold_correct/len(cold)*100:.1f}%")
     
     lines.append("-" * 50)
@@ -340,120 +670,127 @@ def format_kb_summary_for_prompt(lookback_days=90):
     return "\n".join(lines)
 
 
-def extract_signals_from_analysis(momentum_results, kol_predictions, market_breadth_data, advice_direction):
-    """从分析结果中提取信号，用于记录到知识库
-    
-    Args:
-        momentum_results: 动量分析结果
-        kol_predictions: KOL预测列表
-        market_breadth_data: 市场宽度数据
-        advice_direction: 最终建议方向
-    
-    Returns:
-        list: 信号事件列表，每个事件包含 target/signals/advice_direction
+def _eligible_target_predictions(predictions):
+    """综合报告是二手引用；复盘和仅提及也不是当前标的建议。"""
+    result = []
+    for raw in predictions or []:
+        if not isinstance(raw, dict):
+            continue
+        pred = normalize_prediction(raw)
+        if pred.get("channel") == "merged":
+            continue
+        if pred.get("intent") in ("recap", "mention"):
+            continue
+        result.append(pred)
+    return result
+
+
+def _global_consensus(predictions):
+    votes = _source_votes(predictions)
+    direction, counts, mixed_count, unknown_count = _consensus_from_votes(votes)
+    return {
+        **counts,
+        "mixed": mixed_count,
+        "unknown": unknown_count,
+        "source_count": len(votes),
+        "consensus_direction": direction,
+        "method": "one_vote_per_channel_author_v1",
+    }
+
+
+def extract_signals_from_analysis(momentum_results, kol_predictions, market_breadth_data,
+                                  advice_direction=None, market_advice_direction=None):
+    """提取每个动量标的的行情信号和其自身的 KOL 来源证据。
+
+    advice_direction 为兼容旧调用保留，视作 market_advice_direction；
+    它不会再被复制成每个标的的 advice_direction。
     """
     events = []
-    
-    # 提取KOL共识
-    kol_consensus = {"bullish": 0, "bearish": 0, "neutral": 0}
-    for pred in kol_predictions:
-        direction = pred.get("direction", "neutral")
-        if direction in kol_consensus:
-            kol_consensus[direction] += 1
-    
-    # 共识方向
-    if kol_consensus["bullish"] > kol_consensus["bearish"] and kol_consensus["bullish"] > kol_consensus["neutral"]:
-        kol_consensus["consensus_direction"] = "bullish"
-    elif kol_consensus["bearish"] > kol_consensus["bullish"] and kol_consensus["bearish"] > kol_consensus["neutral"]:
-        kol_consensus["consensus_direction"] = "bearish"
-    else:
-        kol_consensus["consensus_direction"] = "neutral"
-    
-    # 提取市场环境
+    if not momentum_results:
+        return events
+
+    predictions = _eligible_target_predictions(kol_predictions)
+    market_direction = market_advice_direction or advice_direction
+    global_consensus = _global_consensus(predictions)
     market_env = {}
-    if market_breadth_data:
-        market_env["temperature"] = market_breadth_data.get("temperature")
-        market_env["limit_up"] = market_breadth_data.get("limit_up_count")
-        market_env["north_flow"] = market_breadth_data.get("north_flow_yi")
-    
-    # 从动量结果中提取每个标的的信号
-    if momentum_results:
-        date_str = momentum_results.get("analysis_date", datetime.now().strftime("%Y-%m-%d"))
-        
-        for stock in momentum_results.get("stocks", []):
-            factors = stock.get("momentum_factors", {})
+    if isinstance(market_breadth_data, dict):
+        market_env = {
+            "temperature": market_breadth_data.get("temperature"),
+            "temperature_available_components": market_breadth_data.get("available_components"),
+            "temperature_is_calibrated": market_breadth_data.get("is_calibrated", False),
+            "limit_up": market_breadth_data.get("limit_up_count"),
+        }
+
+    date_str = momentum_results.get("analysis_date", datetime.now().strftime("%Y-%m-%d"))
+    seen_targets = set()
+    for target_type, collection in (("stock", "stocks"), ("index", "indices")):
+        for item in momentum_results.get(collection, []) or []:
+            if not isinstance(item, dict):
+                continue
+            target = {
+                "name": item.get("name", ""),
+                "target": item.get("name", ""),
+                "target_type": target_type,
+                "code": item.get("code", ""),
+            }
+            target_code = _prediction_code(target)
+            target_key = (target_type, target_code or _clean_name(target["target"]))
+            if target_key in seen_targets:
+                continue
+            seen_targets.add(target_key)
+
+            factors = item.get("momentum_factors", {}) or {}
+            trend = factors.get("trend_strength") or {}
+            breakout = factors.get("breakout") or {}
+            technical = factors.get("technical_indicators") or {}
+            target_consensus = build_target_consensus(target, predictions)
             signals = {
                 "momentum": {
-                    "trend": factors.get("trend_strength", {}).get("trend_direction") if factors.get("trend_strength") else None,
-                    "breakout": factors.get("breakout", {}).get("breakout_signal") if factors.get("breakout") else None,
-                    "rsi": factors.get("technical_indicators", {}).get("rsi_14") if factors.get("technical_indicators") else None,
-                    "macd": factors.get("technical_indicators", {}).get("macd_signal") if factors.get("technical_indicators") else None,
+                    "trend": trend.get("trend_direction"),
+                    "breakout": breakout.get("breakout_signal"),
+                    "rsi": technical.get("rsi_14"),
+                    "macd": technical.get("macd_signal"),
                 },
-                "kol_consensus": kol_consensus,
+                "kol_consensus": target_consensus,
+                "market_kol_consensus": global_consensus,
                 "market_env": market_env,
             }
-            
             events.append({
                 "date": date_str,
-                "target": stock.get("name", ""),
-                "target_type": "stock",
-                "code": stock.get("code", ""),
+                "target": target["name"],
+                "target_type": target_type,
+                "code": item.get("code", ""),
                 "signals": signals,
-                "advice_direction": advice_direction,
+                "advice_direction": target_consensus["direction"],
+                "market_advice_direction": market_direction,
             })
-        
-        for idx in momentum_results.get("indices", []):
-            factors = idx.get("momentum_factors", {})
-            signals = {
-                "momentum": {
-                    "trend": factors.get("trend_strength", {}).get("trend_direction") if factors.get("trend_strength") else None,
-                    "breakout": factors.get("breakout", {}).get("breakout_signal") if factors.get("breakout") else None,
-                    "rsi": factors.get("technical_indicators", {}).get("rsi_14") if factors.get("technical_indicators") else None,
-                    "macd": factors.get("technical_indicators", {}).get("macd_signal") if factors.get("technical_indicators") else None,
-                },
-                "kol_consensus": kol_consensus,
-                "market_env": market_env,
-            }
-            
-            events.append({
-                "date": date_str,
-                "target": idx.get("name", ""),
-                "target_type": "index",
-                "code": idx.get("code", ""),
-                "signals": signals,
-                "advice_direction": advice_direction,
-            })
-    
     return events
 
 
-def record_signals_from_analysis(momentum_results, kol_predictions, market_breadth_data, advice_direction):
-    """从分析结果中提取并记录信号到知识库
-    
-    Args:
-        momentum_results: 动量分析结果
-        kol_predictions: KOL预测列表
-        market_breadth_data: 市场宽度数据
-        advice_direction: 最终建议方向
-    
-    Returns:
-        int: 记录的事件数量
-    """
+def record_signals_from_analysis(momentum_results, kol_predictions, market_breadth_data,
+                                 advice_direction=None, market_advice_direction=None):
+    """记录信号事件；单条写入失败不影响其余事件和主分析。"""
     events = extract_signals_from_analysis(
-        momentum_results, kol_predictions, market_breadth_data, advice_direction
+        momentum_results, kol_predictions, market_breadth_data,
+        advice_direction=advice_direction,
+        market_advice_direction=market_advice_direction,
     )
-    
+
     count = 0
     for event in events:
-        if record_signal_event(
-            event["date"], event["target"], event["target_type"],
-            event["code"], event["signals"], event["advice_direction"]
-        ):
-            count += 1
-    
+        try:
+            if record_signal_event(
+                event["date"], event["target"], event["target_type"],
+                event["code"], event["signals"], event["advice_direction"],
+                market_advice_direction=event.get("market_advice_direction"),
+            ):
+                count += 1
+        except Exception as e:
+            print(f"记录单条信号失败 {event.get('target')}: {e}")
+
     if count > 0:
         print(f"已记录 {count} 条信号事件到知识库")
-    
+
     return count
 
 

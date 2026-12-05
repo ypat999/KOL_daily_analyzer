@@ -525,7 +525,10 @@ def score_prediction(prediction, actual):
     if not actual:
         return None
 
-    direction = prediction.get("direction", "neutral")
+    direction = prediction.get("direction", "unknown")
+    if direction not in ("bullish", "bearish", "neutral"):
+        # 未知或分歧方向没有可证伪的方向命题，不进入命中率/评分分母。
+        return None
     ret = actual["return_pct"]
     max_ret = actual["max_return"]
     min_ret = actual["min_return"]
@@ -695,6 +698,10 @@ def run_backtest(months=2, eval_horizon=EVAL_HORIZON_DAYS):
 
             if target_type == "sector":
                 print(f"  跳过板块类预测（无法量化验证）: {target}")
+                continue
+
+            if direction not in ("bullish", "bearish", "neutral"):
+                print(f"  跳过无明确方向的观点: {target} ({direction})")
                 continue
 
             dir_label = {"bullish": "看多", "bearish": "看空", "neutral": "中性"}.get(direction, direction)

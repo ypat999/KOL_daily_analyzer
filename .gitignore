@@ -222,6 +222,9 @@ state/*
 # 保留目录本身（git 不跟踪空目录）
 !.gitkeep
 
+# 本地规格与实施流程产物
+.trae/
+
 # 敏感配置（密钥 / 持仓 / 推送 token）
 config/deepseek_api_key.txt
 config/positions.json
