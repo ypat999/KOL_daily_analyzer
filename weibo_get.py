@@ -13,7 +13,11 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.chrome.service import Service
 from webdriver_manager.chrome import ChromeDriverManager
 
-from cookie_validator import _get_chrome_service, wait_for_manual_login, _has_weibo_login_cookie
+from cookie_validator import (
+    _get_chrome_service,
+    wait_for_manual_login,
+    get_weibo_login_state,
+)
 from deepseek_summary import deepseek_summary
 from date_utils import get_current_analysis_date, ensure_archive_folder, print_date_info, get_friday_date_for_weekend
 from prediction_recorder import record_predictions_from_advice
@@ -65,66 +69,18 @@ def check_weibo_cookie_validity(driver):
     """
     try:
         time.sleep(3)
-        
-        current_url = driver.current_url
-        page_source = driver.page_source
-        
-        login_indicators = [
-            "passport-login",
-            "请登录",
-            "sign-in",
-            "login-form",
-            "请先登录",
-            "重新登录",
-            "前方有点拥堵",
-            "请登录后使用"
-        ]
-        
-        for indicator in login_indicators:
-            if indicator in page_source.lower() or indicator in page_source:
-                print(f"检测到微博cookie已失效（发现登录指示器: {indicator}）")
-                return False
-        
-        logged_in_indicators = [
-            ('[class*="avatar"]', '头像'),
-            ('[class*="user-info"]', '用户信息'),
-            ('[class*="nickname"]', '昵称'),
-            ('[class*="username"]', '用户名'),
-            ('[class*="profile"]', '个人资料'),
-            ('.woo-avatar-img', '微博头像'),
-            ('[class*="Card-user"]', '用户卡片'),
-        ]
-        
-        found_indicators = []
-        for selector, name in logged_in_indicators:
-            try:
-                elements = driver.find_elements(By.CSS_SELECTOR, selector)
-                if elements and len(elements) > 0:
-                    found_indicators.append(name)
-            except:
-                pass
-        
-        if found_indicators:
-            print(f"微博cookie有效（检测到登录元素: {', '.join(found_indicators)}）")
+        state, detail = get_weibo_login_state(driver)
+        if state is True:
+            print(f"微博cookie有效（{detail}）")
             return True
-        
-        if "weibo.com/login" in current_url.lower() or "passport.weibo.com" in current_url.lower():
-            print("检测到微博cookie已失效（跳转到登录页）")
+        if state is False:
+            print(f"检测到微博cookie已失效（{detail}）")
             return False
-        
-        try:
-            page_text = driver.find_element(By.TAG_NAME, 'body').text
-            if "登录" in page_text[:500]:
-                login_count = page_text.count("登录")
-                if login_count > 2:
-                    print(f"检测到微博cookie可能失效（登录字样出现{login_count}次）")
-                    return False
-        except:
-            pass
-        
-        print("微博cookie状态未知，假设有效")
-        return True
-        
+
+        # 无法确认时不能默认有效，否则会把未登录页面当成已登录继续抓取
+        print(f"微博cookie状态未知，按失效处理（{detail}）")
+        return False
+
     except Exception as e:
         print(f"检测cookie有效性时出错: {str(e)}")
         return False
@@ -168,29 +124,13 @@ def login_and_save_cookie(driver):
         print(f"登录失败: {str(e)}")
         return False
 
-WEIBO_LOGIN_REQUIRED_HINTS = (
-    "前方有点拥堵",
-    "请登录后使用",
-    "请先登录",
-    "passport-login",
-)
-
 def _weibo_login_ready(driver):
-    """判定微博是否真的登录成功：cookie 存在且当前页面不再是登录/限流页。
+    """判定微博是否真的登录成功：当前页面存在明确的账号级登录信号。
 
-    仅检查 cookie 是否存在不够——失效的旧 cookie 仍在浏览器里，
-    会让程序在用户尚未登录时误判为已登录。
+    不再只检查 cookie 是否存在，也不以信息流作者头像作为成功依据。
     """
-    if not _has_weibo_login_cookie(driver):
-        return False
-    try:
-        page_source = driver.page_source
-        current_url = driver.current_url
-    except Exception:
-        return False
-    if "weibo.com/login" in current_url.lower() or "passport.weibo.com" in current_url.lower():
-        return False
-    return not any(hint in page_source for hint in WEIBO_LOGIN_REQUIRED_HINTS)
+    state, _ = get_weibo_login_state(driver)
+    return state is True
 
 def perform_manual_login(driver):
     """执行手动登录流程（浏览器内登录，程序自动检测登录态，无需在终端按 Enter）"""

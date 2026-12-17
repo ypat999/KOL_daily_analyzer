@@ -146,6 +146,77 @@ def check_cookie_exists(platform: str) -> bool:
             pass
     return False
 
+WEIBO_LOGIN_HINTS = (
+    "passport-login",
+    "请登录",
+    "sign-in",
+    "login-form",
+    "请先登录",
+    "重新登录",
+    "前方有点拥堵",
+    "请登录后使用",
+)
+
+
+def get_weibo_login_state(driver):
+    """判断微博当前页面的登录状态。
+
+    信息流中每条微博都有作者头像，不能用 [class*="avatar"] 等宽泛选择器
+    作为登录成功依据。只认当前账号的 $CONFIG.uid 或顶部个人头像。
+
+    Returns:
+        (state, detail): state=True 已登录，False 未登录/被限流，None 无法确认
+    """
+    try:
+        current_url = (driver.current_url or "").lower()
+        page_source = driver.page_source or ""
+    except Exception as e:
+        return None, f"读取页面失败: {str(e)[:100]}"
+
+    source_lower = page_source.lower()
+    for indicator in WEIBO_LOGIN_HINTS:
+        if indicator in page_source or indicator.lower() in source_lower:
+            return False, f"发现登录/限流提示: {indicator}"
+
+    if any(path in current_url for path in (
+        "weibo.com/login", "weibo.com/newlogin", "passport.weibo.com"
+    )):
+        return False, f"跳转到登录页: {current_url[:120]}"
+
+    try:
+        uid = driver.execute_script(
+            "return window.$CONFIG && window.$CONFIG.uid "
+            "? String(window.$CONFIG.uid) : '';"
+        )
+    except Exception:
+        uid = ""
+    if uid and uid != "0":
+        return True, f"当前账号 uid={uid}"
+
+    try:
+        has_profile_avatar = driver.execute_script(
+            """
+            return Array.from(document.querySelectorAll('img[alt="profile"]')).some(img => {
+                const r = img.getBoundingClientRect();
+                return r.width > 0 && r.height > 0 && r.top >= 0 && r.top < 200;
+            });
+            """
+        )
+    except Exception:
+        has_profile_avatar = False
+    if has_profile_avatar:
+        return True, "检测到顶部个人头像"
+
+    try:
+        body_text = driver.find_element(By.TAG_NAME, "body").text or ""
+    except Exception:
+        body_text = ""
+    if "登录/注册" in body_text:
+        return False, "页面显示登录/注册入口"
+
+    return None, "未找到当前账号登录信号"
+
+
 def validate_weibo_cookie() -> tuple:
     """验证微博cookie是否有效
     
@@ -211,44 +282,13 @@ def validate_weibo_cookie() -> tuple:
             except Exception:
                 pass  # 超时也继续
             time.sleep(3)
-            
-            page_source = driver.page_source
-            current_url = driver.current_url
-            
-            login_indicators = [
-                "passport-login",
-                "请登录",
-                "sign-in",
-                "login-form",
-                "请先登录",
-                "重新登录",
-                "前方有点拥堵",
-                "请登录后使用"
-            ]
-            
-            for indicator in login_indicators:
-                if indicator in page_source.lower() or indicator in page_source:
-                    return False, f"微博cookie已失效（发现登录指示器: {indicator}）"
-            
-            if "weibo.com/login" in current_url.lower() or "passport.weibo.com" in current_url.lower():
-                return False, "微博cookie已失效（跳转到登录页）"
-            
-            logged_in_indicators = [
-                ('[class*="avatar"]', '头像'),
-                ('[class*="user-info"]', '用户信息'),
-                ('[class*="nickname"]', '昵称'),
-                ('.woo-avatar-img', '微博头像'),
-            ]
-            
-            for selector, name in logged_in_indicators:
-                try:
-                    elements = driver.find_elements(By.CSS_SELECTOR, selector)
-                    if elements and len(elements) > 0:
-                        return True, f"微博cookie有效（检测到登录元素: {name}）"
-                except:
-                    pass
-            
-            return False, "微博cookie状态未知，可能已失效"
+
+            state, detail = get_weibo_login_state(driver)
+            if state is True:
+                return True, f"微博cookie有效（{detail}）"
+            if state is False:
+                return False, f"微博cookie已失效（{detail}）"
+            return False, f"微博cookie状态未知，可能已失效（{detail}）"
             
         finally:
             driver.quit()
@@ -419,7 +459,9 @@ def manual_login_weibo() -> bool:
         print("\n" + "="*50)
         print("请在浏览器中手动登录微博，程序会自动检测登录状态…")
         print("="*50 + "\n")
-        if not wait_for_manual_login(driver, lambda: _has_weibo_login_cookie(driver), "微博"):
+        if not wait_for_manual_login(
+            driver, lambda: get_weibo_login_state(driver)[0] is True, "微博"
+        ):
             driver.quit()
             return False
         

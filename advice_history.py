@@ -90,14 +90,14 @@ def extract_advice_summary(advice_text):
     if go_match:
         summary["go_no_go"] = go_match.group(1)
     
-    # 提取仓位建议
-    position_match = re.search(r"总仓位[^0-9]*(\d+)\s*%", advice_text)
+    # 提取仓位建议，兼容“20%”和“20-30%”两种区间表述。
+    position_pattern = r"(\d+)(?:\s*[-—~至]\s*(\d+))?\s*%"
+    position_match = re.search(r"总仓位[^0-9\n]{0,20}" + position_pattern, advice_text)
+    if not position_match:
+        position_match = re.search(r"仓位[^0-9\n]{0,20}" + position_pattern, advice_text)
     if position_match:
-        summary["position_advice"] = position_match.group(1) + "%"
-    else:
-        position_match = re.search(r"仓位[^0-9]*(\d+)\s*%", advice_text)
-        if position_match:
-            summary["position_advice"] = position_match.group(1) + "%"
+        low, high = position_match.group(1), position_match.group(2)
+        summary["position_advice"] = f"{low}-{high}%" if high else f"{low}%"
     
     # 提取核心标的（做多/做空 XXX）
     target_patterns = [
@@ -120,7 +120,8 @@ def extract_advice_summary(advice_text):
     key_view_lines = []
     for line in lines:
         line = line.strip()
-        if not line or line.startswith("━") or line.startswith("★") or line.startswith("第"):
+        if (not line or line.startswith(("━", "★", "第", "#", "|", "```"))
+                or re.fullmatch(r"[\s|:\-]+", line)):
             continue
         if len(line) > 10:
             key_view_lines.append(line)
