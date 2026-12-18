@@ -1,0 +1,3 @@
+[submodule "quant"]
+	path = quant
+	url = https://github.com/ypat999/quant-in-gpt-era.git
