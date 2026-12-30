@@ -567,7 +567,7 @@ def open_weread_verify_page(mp_id=None, max_wait=180):
             url = None
     use_probe = url is None                     # 定位不到该公众号页面 → 用账号级探测判断
     url = url or _pick_mp_reader_url() or WEREAD_BASE
-    driver = _create_content_browser()
+    driver = _create_content_browser(headless=False)
     if driver is None:
         print(f"  无法打开浏览器，请手动打开 {url} 完成人机验证后重跑")
         return False
@@ -650,11 +650,14 @@ def fetch_article_content(url):
         return None
 
 
-def _create_content_browser():
-    """创建抓正文用的真实 Chrome（复用 bili 反爬配置；懒加载避免拖慢纯 API 流程）"""
+def _create_content_browser(headless=True):
+    """创建抓正文用的真实 Chrome（复用 bili 反爬配置；懒加载避免拖慢纯 API 流程）
+
+    默认 headless 无窗口运行，不抢前台焦点；人机验证页需要用户看到并点击，传 headless=False。
+    """
     try:
         from bili_summary import setup_browser
-        return setup_browser()
+        return setup_browser(headless=headless)
     except Exception as e:
         print(f"  创建浏览器失败: {e}")
         return None

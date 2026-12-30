@@ -79,7 +79,8 @@ if _state in ("ok", "verify"):
 print(f"已保存凭据不可用（探测:{_state or '无凭据'}），启动浏览器扫码登录...")
 
 # ===== 第二步：扫码登录 =====
-driver = setup_browser()
+# 扫码需要人工看页面，这里必须用可见窗口（不能 headless）
+driver = setup_browser(headless=False)
 try:
     driver.get("https://weread.qq.com")
     time.sleep(5)

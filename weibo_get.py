@@ -15,7 +15,8 @@ from webdriver_manager.chrome import ChromeDriverManager
 
 from cookie_validator import (
     _get_chrome_service,
-    wait_for_manual_login,
+    add_headless_options,
+    manual_login_weibo,
     get_weibo_login_state,
 )
 from deepseek_summary import deepseek_summary
@@ -37,8 +38,12 @@ WEIBO_USER_IDS = [
 WEIBO_URL = "https://weibo.com/"
 WEIBO_COOKIE_PATH = os.path.join("state", "weibo_cookies.json")
 
-def setup_browser():
-    """初始化浏览器"""
+def setup_browser(headless=True):
+    """初始化浏览器
+
+    默认 headless 无窗口运行（抓取不需要看页面，避免 Chrome 窗口弹到前台抢焦点）；
+    需要人工登录时另开可见窗口，见 perform_manual_login。
+    """
     options = webdriver.ChromeOptions()
     options.add_argument("--disable-blink-features=AutomationControlled")
     options.add_experimental_option("excludeSwitches", ["enable-automation"])
@@ -46,6 +51,8 @@ def setup_browser():
     options.add_argument("--ignore-certificate-errors")
     options.add_argument("--ignore-ssl-errors")
     options.add_experimental_option("excludeSwitches", ["enable-logging"])
+    if headless:
+        add_headless_options(options)
     
     service = _get_chrome_service()
     if service is None:
@@ -124,47 +131,42 @@ def login_and_save_cookie(driver):
         print(f"登录失败: {str(e)}")
         return False
 
-def _weibo_login_ready(driver):
-    """判定微博是否真的登录成功：当前页面存在明确的账号级登录信号。
-
-    不再只检查 cookie 是否存在，也不以信息流作者头像作为成功依据。
-    """
-    state, _ = get_weibo_login_state(driver)
-    return state is True
-
 def perform_manual_login(driver):
-    """执行手动登录流程（浏览器内登录，程序自动检测登录态，无需在终端按 Enter）"""
-    driver.get(WEIBO_URL)
-    # 清除浏览器中残留的失效cookie，避免未登录就被判定为已登录
-    try:
-        for cookie in driver.get_cookies():
-            try:
-                driver.delete_cookie(cookie["name"])
-            except Exception:
-                pass
-    except Exception:
-        pass
-    driver.get(WEIBO_URL)
+    """执行手动登录流程，并把新cookie注入当前抓取浏览器
+
+    抓取浏览器默认 headless 无窗口，无法在其中扫码/输密码；这里另开一个可见 Chrome 窗口
+    （manual_login_weibo）完成登录并保存 cookie，再把新 cookie 注入抓取浏览器继续抓取。
+    """
     print("\n" + "="*50)
-    print("请在浏览器中手动登录微博，程序会自动检测登录状态…")
+    print("微博cookie无效，弹出登录窗口，请手动登录微博（程序会自动检测登录状态）…")
     print("="*50 + "\n")
-    if not wait_for_manual_login(driver, lambda: _weibo_login_ready(driver), "微博"):
+    if manual_login_weibo() is not True:
+        print("微博手动登录失败")
         return False
 
-    time.sleep(2)
-    
     try:
-        cookies = driver.get_cookies()
-        if cookies:
-            with open(WEIBO_COOKIE_PATH, 'w', encoding='utf-8') as f:
-                json.dump(cookies, f)
-            print("登录成功，已保存新cookie")
-            return True
-        else:
-            print("未获取到cookie，登录失败")
-            return False
+        driver.get(WEIBO_URL)
+        # 清除抓取浏览器中残留的失效cookie，避免新旧cookie混用
+        try:
+            for cookie in driver.get_cookies():
+                try:
+                    driver.delete_cookie(cookie["name"])
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        with open(WEIBO_COOKIE_PATH, 'r', encoding='utf-8') as f:
+            cookies = json.load(f)
+        for cookie in cookies:
+            try:
+                driver.add_cookie(cookie)
+            except Exception:
+                pass
+        driver.refresh()
+        print("已把新cookie注入抓取浏览器")
+        return True
     except Exception as e:
-        print(f"保存cookie时出错: {str(e)}")
+        print(f"注入新cookie失败: {str(e)}")
         return False
 
 def is_within_limit_hours(publish_date: str) -> bool:

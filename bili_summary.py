@@ -30,7 +30,7 @@ import tempfile
 import os
 import json
 
-from cookie_validator import _get_chrome_service
+from cookie_validator import _get_chrome_service, add_headless_options
 from extract_subtitle import extract_subtitle_from_url
 from deepseek_summary import deepseek_summary
 from date_utils import get_current_analysis_date, ensure_archive_folder, print_date_info, get_friday_date_for_weekend
@@ -67,7 +67,12 @@ UP_MIDS = list(UP_NAMES.keys())  # B站UP主用户ID
 COOKIE_PATH = os.path.join("state", "bili_cookies.json")  # 统一cookie路径配置
 # 工具函数：浏览器初始化（反爬配置集中管理）
 # 修改setup_browser函数使用selenium-wire
-def setup_browser():
+def setup_browser(headless=True):
+    """初始化浏览器
+
+    默认 headless 无窗口运行（抓取不需要看页面，避免 Chrome 窗口弹到前台抢焦点）；
+    扫码登录/人机验证等需要人工看页面的流程显式传 headless=False。
+    """
     options = webdriver.ChromeOptions()
     # 反指纹配置
     options.add_argument("--disable-blink-features=AutomationControlled")
@@ -92,6 +97,8 @@ def setup_browser():
     # eager: driver.get 在 DOMContentLoaded 即返回，避免 B站视频页等全部资源加载
     # 导致 seleniumwire 后端(localhost:port) 120s 超时 (Read timed out)
     options.page_load_strategy = 'eager'
+    if headless:
+        add_headless_options(options)
     # 初始化驱动
     # 使用selenium-wire的Chrome驱动
     service = _get_chrome_service()
@@ -239,20 +246,30 @@ def login_and_save_cookie(driver) -> bool:
         )
         print("登录状态验证成功，使用已保存的cookie")
         return True
-    except (FileNotFoundError, Exception):
-        print("出错：", Exception)
-        # 执行登录流程
+    except Exception as e:
+        print("出错：", e)
+        # 保存的cookie无效：抓取浏览器默认 headless 无窗口，无法在其中人工登录；
+        # 另开可见窗口（manual_login_bili）完成登录并保存 cookie，再注入抓取浏览器
         print("未找到有效cookie，执行登录...")
-        driver.get("https://passport.bilibili.com/login")
-        # （需补充验证码处理逻辑）
-        WebDriverWait(driver, 120).until(
-            EC.presence_of_element_located((By.CSS_SELECTOR, '.bili-avatar'))
-        )
-        # 保存新cookie
-        with open(COOKIE_PATH, 'w', encoding='utf-8') as f:
-            json.dump(driver.get_cookies(), f)
-        print("登录成功，已保存新cookie")
-        return True
+        from cookie_validator import manual_login_bili
+        if manual_login_bili() is not True:
+            print("B站手动登录失败")
+            return False
+        try:
+            with open(COOKIE_PATH, 'r', encoding='utf-8') as f:
+                cookies = json.loads(f.read())
+            driver.get("https://www.bilibili.com")
+            for cookie in cookies:
+                driver.add_cookie(cookie)
+            driver.refresh()
+            WebDriverWait(driver, 30).until(
+                EC.presence_of_element_located((By.CSS_SELECTOR, '.bili-avatar'))
+            )
+            print("登录成功，已注入新cookie")
+            return True
+        except Exception as e2:
+            print(f"注入新cookie失败: {e2}")
+            return False
     return False
 
 # 主流程函数：获取UP主视频列表（逻辑清晰化）

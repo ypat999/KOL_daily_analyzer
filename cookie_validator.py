@@ -127,6 +127,21 @@ def _get_chrome_service():
         print(f"下载chromedriver失败: {e}")
         return None
 
+def add_headless_options(options):
+    """给 ChromeOptions 加上无窗口(headless)运行参数，避免自动化浏览器弹窗抢占前台焦点
+
+    抓取类任务不需要人看页面，用新版 headless（完整 Chrome 渲染内核）运行，不弹出任何窗口；
+    同时使用普通 Chrome 的 UA，避免站点按 UA 里的 HeadlessChrome 标记触发风控。
+    需要人扫码/点验证码的流程不要调用本函数（保持可见窗口）。
+    """
+    options.add_argument("--headless=new")
+    chrome_major = _get_chrome_major_version() or 130
+    options.add_argument(
+        "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        f"(KHTML, like Gecko) Chrome/{chrome_major}.0.0.0 Safari/537.36"
+    )
+
+
 COOKIE_FILES = {
     "weibo": os.path.join("state", "weibo_cookies.json"),
     "bili": os.path.join("state", "bili_cookies.json"),
