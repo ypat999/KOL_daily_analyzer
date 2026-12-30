@@ -58,6 +58,82 @@ def save_positions(positions):
         print(f"保存持仓数据失败: {e}")
         return False
 
+def record_sale_execution(code, shares, price, fee=0.0, account=None,
+                          alert_id=None, note=""):
+    """登记一笔已确认卖出，并同步持仓和已录入现金。
+
+    这是人工确认实际成交后的账务入口，不是交易接口。
+    - shares/price 必须来自券商成交回报，不能由“减仓50%”自动推定；
+    - 现金条目存在时，按 shares*price-fee 增加现金；
+    - 未录入现金条目时不凭空创建完整现金账，只更新证券数量并提示总资产仍不完整。
+    """
+    code = normalize(code, None) or str(code or "")
+    code6 = strip_prefix(code)
+    shares = int(shares)
+    price = float(price)
+    fee = float(fee or 0)
+    if shares <= 0 or price <= 0:
+        raise ValueError("成交股数和成交均价必须大于0")
+    if fee < 0:
+        raise ValueError("费用不能为负")
+
+    positions = load_positions()
+    matches = []
+    for group in ("stocks", "indices"):
+        for rec in positions.get(group, []):
+            if strip_prefix(rec.get("code")) != code6:
+                continue
+            if account and rec.get("account") != account:
+                continue
+            matches.append((group, rec))
+    if not matches:
+        raise ValueError(f"未找到持仓 {code}" + (f" / 账户 {account}" if account else ""))
+    if len(matches) > 1:
+        accounts = sorted({str(rec.get("account")) for _, rec in matches})
+        raise ValueError(f"同一代码存在多个账户 {accounts}，请用 --account 指定")
+
+    group, rec = matches[0]
+    held = int(float(rec.get("shares", 0) or 0))
+    if shares > held:
+        raise ValueError(f"卖出 {shares} 股超过当前记录持仓 {held} 股；请先核对并更新持仓")
+
+    proceeds = round(shares * price - fee, 2)
+    rec["shares"] = held - shares
+    rec["last_execution_date"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    cash_rec = None
+    for candidate in positions.get("stocks", []):
+        if strip_prefix(candidate.get("code")) == "000000" or "现金" in str(candidate.get("name", "")):
+            cash_rec = candidate
+            break
+    cash_before = None
+    if cash_rec is not None:
+        cash_before = float(cash_rec.get("shares", 0) or 0)
+        cash_rec["shares"] = cash_before + proceeds
+
+    if not save_positions(positions):
+        raise RuntimeError("持仓保存失败，成交未登记")
+
+    execution = {
+        "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "code": rec.get("code"), "name": rec.get("name"), "side": "sell",
+        "shares": shares, "price": price, "fee": fee,
+        "net_proceeds": proceeds, "account": rec.get("account"),
+        "alert_id": alert_id, "note": note,
+        "remaining_shares": rec["shares"],
+        "cash_updated": cash_rec is not None,
+    }
+    try:
+        log_path = os.path.join("data", "trade_executions.jsonl")
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(execution, ensure_ascii=False) + "\n")
+    except Exception as e:
+        print(f"[成交登记] 持仓已更新，但成交流水写入失败: {e}")
+
+    return execution
+
+
 def add_stock_position(code, name, shares, cost_price, account="default"):
     """添加股票持仓
     
@@ -451,50 +527,95 @@ def calculate_portfolio_risk(positions=None):
     if positions is None:
         positions = load_positions()
     
-    stocks = positions.get("stocks", [])
-    if not stocks:
+    raw_stocks = positions.get("stocks", [])
+    # 000000/“现金持仓”是资金哨兵，不是股票；ETF 在 indices 中，也必须计入账户仓位。
+    stocks = [
+        s for s in raw_stocks
+        if strip_prefix(s.get("code", "")) != "000000" and "现金" not in str(s.get("name", ""))
+    ]
+    etfs = positions.get("indices", [])
+    cash_value = sum(
+        float(s.get("shares", 0) or 0)
+        for s in raw_stocks
+        if strip_prefix(s.get("code", "")) == "000000" or "现金" in str(s.get("name", ""))
+    )
+    if not stocks and not etfs:
         return None
-    
-    # 1. 仓位集中度
-    total_value = 0
+
+    # 1. 仓位集中度：统一以“证券市值 + 已录入现金”的账户总资产为分母。
+    # 旧版只统计股票且把现金当股票，导致单一个股权重被显著高估、ETF 仓位被遗漏。
+    market_value = 0.0
+    stock_value = 0.0
+    etf_value = 0.0
     position_values = []
-    for s in stocks:
-        df = get_stock_kline(s["code"], days=5)
+    instruments = [("stock", s) for s in stocks] + [("etf", s) for s in etfs]
+    for asset_type, s in instruments:
+        df = None
+        try:
+            if asset_type == "stock":
+                df = get_stock_kline(s["code"], days=5)
+            else:
+                df = get_index_kline(s["code"], days=5)
+        except Exception:
+            df = None
+
+        price_date = None
         if df is not None and len(df) > 0:
             current_price = float(df['收盘'].iloc[-1])
+            if '日期' in df.columns:
+                try:
+                    price_date = str(df['日期'].iloc[-1])[:10]
+                except Exception:
+                    price_date = None
+            data_status = "ok"
         else:
-            current_price = s["cost_price"]
-        value = current_price * s["shares"]
+            current_price = float(s.get("cost_price", 0) or 0)
+            data_status = "cost_fallback"
+        value = current_price * float(s.get("shares", 0) or 0)
+        market_value += value
+        if asset_type == "stock":
+            stock_value += value
+        else:
+            etf_value += value
         position_values.append({
             "code": s["code"],
             "name": s["name"],
+            "asset_type": asset_type,
+            "shares": s.get("shares"),
+            "latest_price": round(current_price, 4),
+            "price_date": price_date,
+            "data_status": data_status,
             "value": round(value, 2),
-            "weight": 0,  # 稍后计算
+            "weight": 0,  # 稍后按账户总资产计算
         })
-        total_value += value
-    
-    if total_value == 0:
+
+    if market_value == 0:
         return None
-    
+
+    cash_recorded = cash_value > 0 or any(
+        strip_prefix(s.get("code", "")) == "000000" or "现金" in str(s.get("name", ""))
+        for s in raw_stocks
+    )
+    total_assets = market_value + cash_value
     for pv in position_values:
-        pv["weight"] = round(pv["value"] / total_value * 100, 2)
-    
-    # 按权重排序
+        pv["weight"] = round(pv["value"] / total_assets * 100, 2)
+        pv["weight_of_securities"] = round(pv["value"] / market_value * 100, 2)
+
+    # 按账户权重排序；证券内部集中度另算，避免现金稀释后忽略权益仓单押。
     position_values.sort(key=lambda x: x["weight"], reverse=True)
     max_weight = position_values[0]["weight"] if position_values else 0
     top3_weight = sum(pv["weight"] for pv in position_values[:3])
-    
-    # 2. 板块集中度（用代码前3位粗略分组，实际应查板块归属）
-    sector_map = {}
-    for s in stocks:
-        # 简化：用代码前3位作为板块代理（先剥掉 sh/sz 前缀取纯数字）
-        sector = (strip_prefix(s["code"]) or s["code"])[:3]
-        sector_map.setdefault(sector, []).append(s["name"])
-    sector_concentration = {
-        sector: len(names) for sector, names in sector_map.items()
-    }
-    max_sector_count = max(sector_concentration.values()) if sector_concentration else 0
-    sector_concentration_ratio = max_sector_count / len(stocks) * 100 if stocks else 0
+    max_security_position = max(position_values, key=lambda x: x["weight_of_securities"], default=None)
+    max_security_weight = max_security_position["weight_of_securities"] if max_security_position else 0
+    top3_security_weight = sum(
+        pv["weight_of_securities"]
+        for pv in sorted(position_values, key=lambda x: x["weight_of_securities"], reverse=True)[:3]
+    )
+
+    # 2. 行业集中度：代码前三位只是交易代码片段，不能代表行业，停止输出伪行业分布。
+    # 真正的行业归属可由 F10/行业强弱模块获得，不能用 000/002/600 分组替代。
+    sector_concentration = {}
+    sector_concentration_ratio = None
     
     # 3. 组合最大回撤 & 4. 相关性 & 5. Beta
     # 获取每只股票的历史收益率序列
@@ -575,9 +696,13 @@ def calculate_portfolio_risk(positions=None):
     if max_weight > 30:
         risk_warnings.append(f"单一标的「{position_values[0]['name']}」占比{max_weight}%过高（>30%）")
     if top3_weight > 60:
-        risk_warnings.append(f"前三大持仓占比{top3_weight}%过高（>60%）")
-    if sector_concentration_ratio > 50:
-        risk_warnings.append(f"板块集中度{sector_concentration_ratio:.0f}%过高")
+        risk_warnings.append(f"前三大持仓占账户总资产{top3_weight}%过高（>60%）")
+    if max_security_weight > 50 and max_security_position:
+        risk_warnings.append(
+            f"「{max_security_position['name']}」占证券市值{max_security_weight}%"
+            f"（权重分母口径{max_security_position['weight']}%），权益仓内部高度集中"
+        )
+    # 行业集中度暂不根据代码段伪造；待接入统一行业分类后再启用阈值告警。
     if avg_correlation > 0.7:
         risk_warnings.append(f"持仓间平均相关性{avg_correlation:.2f}过高（>0.7），分散度不足")
     if max_drawdown < -15:
@@ -586,20 +711,36 @@ def calculate_portfolio_risk(positions=None):
         risk_warnings.append(f"组合Beta={portfolio_beta:.2f}偏高，波动大于大盘")
     
     if not risk_warnings:
-        risk_level = "低风险"
+        risk_level = "未见显性预警，不等于低风险"
     elif len(risk_warnings) <= 2:
-        risk_level = "中风险"
+        risk_level = "存在需关注项"
     else:
-        risk_level = "高风险"
+        risk_level = "多项风险预警"
     
     return {
-        "total_value": round(total_value, 2),
-        "position_count": len(stocks),
+        # 保留 total_value 旧字段，语义明确为“证券总市值”，避免下游误当总资产。
+        "total_value": round(market_value, 2),
+        "market_value": round(market_value, 2),
+        "stock_value": round(stock_value, 2),
+        "etf_value": round(etf_value, 2),
+        "cash_value": round(cash_value, 2),
+        # 未录入现金时，账户总资产未知；不得把证券市值伪装成总资产。
+        "total_assets": round(total_assets, 2) if cash_recorded else None,
+        "weight_denominator": round(total_assets, 2),
+        "weight_basis": "account_total_assets" if cash_recorded else "securities_market_value",
+        "cash_recorded": cash_recorded,
+        "stock_position_pct": round(stock_value / total_assets * 100, 2),
+        "equity_position_pct": round(market_value / total_assets * 100, 2),
+        "cash_weight_pct": round(cash_value / total_assets * 100, 2),
+        "position_count": len(stocks) + len(etfs),
         "position_weights": position_values,
         "max_single_weight": max_weight,
         "top3_weight": round(top3_weight, 2),
+        "max_security_weight": round(max_security_weight, 2),
+        "top3_security_weight": round(top3_security_weight, 2),
         "sector_concentration": sector_concentration,
-        "sector_concentration_ratio": round(sector_concentration_ratio, 1),
+        "sector_concentration_ratio": sector_concentration_ratio,
+        "history_scope": "仅股票等权，不含ETF；不代表账户真实收益、回撤或Beta",
         "max_drawdown": round(max_drawdown, 2),
         "avg_correlation": round(avg_correlation, 2),
         "correlation_matrix": correlation_matrix,
@@ -626,28 +767,58 @@ def format_portfolio_risk_report(risk_data):
     lines.append("持仓组合风险分析报告")
     lines.append("=" * 60)
     
-    lines.append(f"\n【组合概览】")
-    lines.append(f"  总市值: ¥{risk_data['total_value']:,.2f}")
-    lines.append(f"  持仓数量: {risk_data['position_count']}只")
-    lines.append(f"  风险等级: {risk_data['risk_level']}")
-    
-    lines.append(f"\n【仓位集中度】")
-    lines.append(f"  最大单一标的占比: {risk_data['max_single_weight']}%")
-    lines.append(f"  前三大持仓占比: {risk_data['top3_weight']}%")
-    lines.append(f"  各持仓权重:")
+    total_value = risk_data.get("total_value", risk_data.get("market_value", 0))
+    basis = risk_data.get("weight_basis", "account_total_assets" if risk_data.get("cash_recorded") else "securities_market_value")
+    denominator = risk_data.get("weight_denominator", total_value)
+    basis_label = "账户总资产（含已录入现金）" if basis == "account_total_assets" else "证券市值（现金未录入，非账户总资产）"
+    lines.append(f"\n【组合概览｜权重分母={basis_label}】")
+    if risk_data.get("total_assets") is not None:
+        lines.append(f"  账户总资产: ¥{risk_data['total_assets']:,.2f}")
+    else:
+        lines.append("  账户总资产: 未知（positions.json 未录入现金）")
+    lines.append(f"  证券总市值: ¥{total_value:,.2f}"
+                 f"（股票 ¥{risk_data.get('stock_value', 0):,.2f} / "
+                 f"ETF ¥{risk_data.get('etf_value', 0):,.2f}）")
+    if risk_data.get("cash_recorded"):
+        lines.append(f"  已录入现金: ¥{risk_data.get('cash_value', 0):,.2f}"
+                     f"（{risk_data.get('cash_weight_pct', 0):.2f}%）")
+    else:
+        lines.append("  现金: 未在 positions.json 录入；下列权重仅以证券市值为分母，"
+                     "不得表述为占账户总资产比例")
+    lines.append(f"  股票市值/权重分母: {risk_data.get('stock_position_pct', 0):.2f}% | "
+                 f"证券市值/权重分母: {risk_data.get('equity_position_pct', 0):.2f}%"
+                 + ("" if basis == "account_total_assets" else "（不是账户总仓位）"))
+    lines.append(f"  持仓数量: {risk_data['position_count']}只（含ETF）")
+    lines.append(f"  风险等级: {risk_data['risk_level']}（仅集中度/历史股票风险代理指标）")
+
+    lines.append(f"\n【标的集中度｜以下权重分母：{basis_label}】")
+    lines.append(f"  最大单一标的权重: {risk_data['max_single_weight']}%")
+    lines.append(f"  前三大标的权重: {risk_data['top3_weight']}%")
+    if risk_data.get("max_security_weight") is not None:
+        lines.append(f"  最大单一标的占证券市值: {risk_data['max_security_weight']}%"
+                     f"（权益仓内部集中度）")
+    lines.append(f"  各持仓权重与行情日期:")
     for pv in risk_data['position_weights']:
-        lines.append(f"    {pv['name']}({pv['code']}): {pv['weight']}% (¥{pv['value']:,.2f})")
-    
-    lines.append(f"\n【板块集中度】")
-    lines.append(f"  最大板块占比: {risk_data['sector_concentration_ratio']}%")
-    for sector, count in risk_data['sector_concentration'].items():
-        lines.append(f"    板块{sector}: {count}只")
-    
-    lines.append(f"\n【组合波动风险】")
-    lines.append(f"  近期最大回撤: {risk_data['max_drawdown']}%")
-    lines.append(f"  持仓间平均相关性: {risk_data['avg_correlation']}")
+        date_note = pv.get("price_date") or "日期未知"
+        if pv.get("data_status") == "cost_fallback":
+            date_note = "行情缺失，以成本价兜底"
+        security_weight = pv.get("weight_of_securities")
+        security_note = f" / 证券内{security_weight}%" if security_weight is not None else ""
+        weight_label = "总资产口径" if basis == "account_total_assets" else "证券市值口径"
+        lines.append(
+            f"    {pv['name']}({pv['code']})[{pv.get('asset_type', 'stock')}]: "
+            f"{weight_label}{pv['weight']}%{security_note} (¥{pv['value']:,.2f}) | "
+            f"计价 {pv.get('latest_price')}，数据日 {date_note}"
+        )
+
+    lines.append(f"\n【行业集中度】未计算：现有代码前三位不是行业分类，禁止将其解释为板块集中度。")
+
+    lines.append(f"\n【历史波动风险｜非账户真实口径】")
+    lines.append(f"  计算范围: {risk_data.get('history_scope', '仅股票等权')}")
+    lines.append(f"  股票等权组合近期最大回撤: {risk_data['max_drawdown']}%")
+    lines.append(f"  股票持仓间平均相关性: {risk_data['avg_correlation']}")
     if risk_data.get('portfolio_beta'):
-        lines.append(f"  组合Beta: {risk_data['portfolio_beta']}（相对上证指数）")
+        lines.append(f"  股票等权组合Beta: {risk_data['portfolio_beta']}（相对上证指数）")
     
     if risk_data['risk_warnings']:
         lines.append(f"\n【⚠️ 风险预警】")
@@ -1253,6 +1424,28 @@ if __name__ == "__main__":
             interactive_add_position()
         elif cmd == "analyze":
             analyze_position_momentum()
+        elif cmd == "sell":
+            import argparse
+            parser = argparse.ArgumentParser(
+                prog="position_manager.py sell",
+                description="登记已确认的卖出成交（不是自动下单），并更新剩余持仓和现金",
+            )
+            parser.add_argument("code")
+            parser.add_argument("--shares", type=int, required=True, help="实际成交股数")
+            parser.add_argument("--price", type=float, required=True, help="实际成交均价")
+            parser.add_argument("--fee", type=float, default=0.0, help="费用合计，默认0")
+            parser.add_argument("--account", default=None)
+            parser.add_argument("--alert-id", default=None)
+            parser.add_argument("--note", default="")
+            args = parser.parse_args(sys.argv[2:])
+            execution = record_sale_execution(
+                args.code, args.shares, args.price, fee=args.fee,
+                account=args.account, alert_id=args.alert_id, note=args.note,
+            )
+            print(f"已登记卖出：{execution['name']} {execution['shares']}股 @ {execution['price']}，"
+                  f"剩余{execution['remaining_shares']}股，净回款¥{execution['net_proceeds']:,.2f}")
+            if not execution["cash_updated"]:
+                print("提示：未找到现金持仓条目，本次只更新证券数量；账户总资产/现金比例仍不完整。")
         elif cmd == "remove":
             if len(sys.argv) >= 3:
                 code = sys.argv[2]
@@ -1261,7 +1454,8 @@ if __name__ == "__main__":
             else:
                 print("用法: python position_manager.py remove <代码> [账户]")
         else:
-            print("用法: python position_manager.py [list|add|analyze|remove]")
+            print("用法: python position_manager.py [list|add|analyze|sell|remove]")
     else:
         list_positions()
-        print("\n命令: list|add|analyze|remove")
+        print("\n命令: list|add|analyze|sell|remove")
+        print("卖出成交登记: python position_manager.py sell <代码> --shares <实际股数> --price <实际均价> [--fee 费用]")

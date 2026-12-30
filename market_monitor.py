@@ -43,6 +43,7 @@
 """
 
 import argparse
+import hashlib
 import json
 import os
 import queue
@@ -66,6 +67,8 @@ try:
 except Exception:
     get_stock_kline = get_index_kline = None
     _calculate_kdj = None
+
+from generate_monitor_params import parse_action_plan, estimate_reduce_shares
 
 CONFIG_PATH = os.path.join("config", "monitor_config.json")
 DEFAULT_CONFIG = {
@@ -94,6 +97,7 @@ CONDITION_TYPES = {
     "price_below": {"params": ["value"], "need": "quote"},
     "cross_above": {"params": ["value"], "need": "quote_prev"},
     "cross_below": {"params": ["value"], "need": "quote_prev"},
+    "drawdown_from_high": {"params": ["pct"], "need": "quote"},
     # 幅度类（相对昨收）
     "pct_change_ge": {"params": ["pct"], "need": "quote"},
     "pct_change_le": {"params": ["pct"], "need": "quote"},
@@ -527,7 +531,8 @@ class Context:
     """一次轮询的数据上下文"""
 
     def __init__(self, now_dt, quotes, market_codes, market_amount_yi,
-                 market_hist, amount_log, prev_price, daily, tech, half_snapshot):
+                 market_hist, amount_log, prev_price, daily, tech, half_snapshot,
+                 peak_prices=None):
         self.now = now_dt
         self.quotes = quotes            # {sina_code: quote}
         self.market_codes = market_codes
@@ -538,6 +543,7 @@ class Context:
         self.daily = daily              # {key: df}
         self.tech = tech                # {sina_code: snapshot}
         self.half_snapshot = half_snapshot  # 11:30 两市成交额快照（亿）
+        self.peak_prices = peak_prices or {}  # 本轮监控观察到的日内高价，非历史最高点
 
     def combined_hist(self):
         """东财历史 + 本地日志合并后的两市成交额序列"""
@@ -628,6 +634,18 @@ def evaluate_condition(cond, alert, ctx):
         if p is None or v is None:
             return False, "无行情/缺value"
         return (p <= v, f"现价 {p} ≤ {v}") if p <= v else (False, f"现价 {p} > {v}")
+
+    if ctype == "drawdown_from_high":
+        p = P()
+        threshold = _f(cond.get("pct"))
+        peaks = getattr(ctx, "peak_prices", {}) or {}
+        peak = _f(peaks.get(code)) or _f((q or {}).get("high"))
+        if p is None or peak is None or peak <= 0 or threshold is None:
+            return False, "无现价/峰值/回撤阈值"
+        drawdown = (peak - p) / peak * 100
+        if drawdown >= threshold:
+            return True, f"现价 {p} 较本轮峰值 {peak:.3f} 回撤 {drawdown:.2f}% ≥ {threshold:.2f}%"
+        return False, f"现价 {p} 较本轮峰值 {peak:.3f} 回撤 {drawdown:.2f}% < {threshold:.2f}%"
 
     if ctype in ("cross_above", "cross_below"):
         v = _f(cond.get("value"))
@@ -1013,7 +1031,7 @@ class PopupManager:
             top.geometry("+100+100")
             tk.Label(top, text=msg, justify="left", font=("Microsoft YaHei", 11),
                      padx=16, pady=12, wraplength=520).pack()
-            tk.Button(top, text="知道了，去执行", font=("Microsoft YaHei", 10),
+            tk.Button(top, text="知道了（成交后另行登记）", font=("Microsoft YaHei", 10),
                       command=top.destroy).pack(pady=(0, 12))
             top.lift()
             top.focus_force()
@@ -1073,15 +1091,91 @@ def load_params(path):
         return json.load(f)
 
 
-def build_message(alert, detail):
+def load_trade_executions(date_prefix=None):
+    path = os.path.join("data", "trade_executions.jsonl")
+    rows = []
+    try:
+        if not os.path.exists(path):
+            return rows
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                    if row.get("side", "sell") != "sell":
+                        continue
+                    if date_prefix and not str(row.get("time", "")).startswith(date_prefix):
+                        continue
+                    rows.append(row)
+                except Exception:
+                    continue
+    except Exception as e:
+        print(f"[成交] 流水读取失败，本批不做已执行抵扣: {e}")
+    return rows
+
+
+def load_executed_shares_by_alert(rows=None):
+    """同一 alert_id 的实际成交股数，用于本批额度抵扣。"""
+    totals = {}
+    for row in rows if rows is not None else load_trade_executions():
+        aid = row.get("alert_id")
+        if aid:
+            totals[aid] = totals.get(aid, 0) + int(row.get("shares") or 0)
+    return totals
+
+
+def build_message(alert, detail, execution_context=None):
+    """生成“复核提醒”，不是自动交易指令或已成交回报。"""
     parts = []
-    prio = alert.get("priority", "中")
-    parts.append(f"[{prio}优先级] {alert.get('group', '')} {alert.get('name', '')} ({alert.get('code', '')})")
+    prio = {"high": "高", "medium": "中", "low": "低"}.get(alert.get("priority"), alert.get("priority", "中"))
+    parts.append(f"[{prio}优先级·人工复核] {alert.get('group', '')} {alert.get('name', '')} ({alert.get('code', '')})")
     if detail:
         parts.append(f"触发依据: {detail}")
-    if alert.get("action"):
-        parts.append(f"→ 操作: {alert['action']}")
-    if alert.get("message"):
+
+    plan = alert.get("action_plan") or parse_action_plan(alert.get("action"), alert.get("reason"))
+    action_text = alert.get("action") or alert.get("message") or "复核当前持仓与计划"
+    parts.append(f"原计划: {action_text}")
+    stage_label = {
+        "first": "首批/试探", "followup": "跟进批次", "protection": "失效保护",
+        "target": "目标仓位调整", "entry": "买入计划", "unspecified": "未分批的原计划",
+        "observation": "观察提醒",
+    }.get(plan.get("stage"), "复核")
+    parts.append(f"执行性质: {stage_label}；先看盘口、量能、板块联动和可卖数量，不保证按触发价成交")
+
+    if execution_context:
+        current = execution_context.get("current_shares")
+        baseline = execution_context.get("baseline_shares")
+        if current is not None:
+            baseline_text = str(baseline) if baseline is not None else "未知（需核对首批前股数）"
+            parts.append(f"持仓核对: 当前记录 {current} 股 / 计划基准 {baseline_text} 股")
+            if plan.get("side") == "sell":
+                shares, hint = estimate_reduce_shares(
+                    plan, current, baseline or current, alert.get("code", ""),
+                    executed_shares=execution_context.get("executed_shares", 0) or 0,
+                )
+                if shares is not None and shares > 0:
+                    parts.append(f"本批参考: {shares} 股")
+                elif shares == 0:
+                    parts.append("本批参考: 0股；不要按原比例重复卖出")
+                if hint:
+                    parts.append(f"数量口径: {hint}")
+        if execution_context.get("stale"):
+            parts.append("注意: 持仓数据可能未随刚才的成交更新；以券商实际可卖数量为准")
+
+    if plan.get("intent") == "reduce" and plan.get("stage") == "unspecified":
+        parts.append("粒度提醒: 原计划只写了一个总比例，未拆首批/跟进；不要一次性机械执行全部比例，"
+                     "除非价格已进入失效保护且与你的风险预算一致")
+    if plan.get("intent") in ("reduce_to_target", "buy_to_target"):
+        parts.append(plan.get("note") or "目标权重需按最新总资产核算，不能直接当作股数比例")
+    if plan.get("intent") == "exit":
+        parts.append("这是剩余仓位的失效保护计划；若已经卖出，先登记成交并停用该标的后续重复提醒")
+
+    code = alert.get("code") or ""
+    if code and plan.get("side") == "sell":
+        parts.append(f"成交后登记（替换为实际股数和均价）: "
+                     f"python position_manager.py sell {code} --shares 实际股数 --price 实际均价 "
+                     f"--alert-id {alert.get('id', '')}")
+    parts.append("程序不会自动下单，也不会把“知道了”视为已成交。")
+    if alert.get("message") and alert.get("message") != action_text:
         parts.append(alert["message"])
     return "\n".join(parts)
 
@@ -1141,12 +1235,102 @@ def run(params, cfg, args):
     all_codes += market_codes
     all_codes = [c for c in dict.fromkeys(all_codes) if c]
 
-    fired = set()          # 当日已触发（once）的 alert id
-    last_fired = {}        # alert id -> 时间戳（cooldown）
+    fired = set()          # 当日已触发（once）的 alert key
+    last_fired = {}        # alert key -> 时间戳（cooldown）
     prev_price = {}
+    peak_prices = {}       # 本轮监控见到的最高价（不是历史最高价）
     daily, tech = {}, {}
     half_snapshot = None
     amount_log = load_amount_log()
+
+    # 计划基准股数在本次运行期间保持不变；实际剩余股数每次触发前从持仓文件刷新。
+    baseline_shares = {}
+    position_file_mtime = None
+
+    def refresh_positions(force=False):
+        """返回 {规范code: {shares, account}}，仅本地使用，不写入推送参数。"""
+        nonlocal position_file_mtime
+        path = os.path.join("config", "positions.json")
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            return {}
+        if not force and mtime == position_file_mtime and hasattr(refresh_positions, "_cache"):
+            return refresh_positions._cache
+        try:
+            from position_manager import load_positions
+            positions = load_positions()
+            holdings = {}
+            for group in ("stocks", "indices"):
+                for p in positions.get(group, []) or []:
+                    kind = "etf" if group == "indices" else "stock"
+                    code = normalize_code(p.get("code"), p.get("kind") or kind)
+                    if not code or code == "sz000000" or "现金" in str(p.get("name", "")):
+                        continue
+                    holdings[code] = {
+                        "shares": int(float(p.get("shares", 0) or 0)),
+                        "account": p.get("account"),
+                    }
+            refresh_positions._cache = holdings
+            position_file_mtime = mtime
+            return holdings
+        except Exception as e:
+            print(f"[持仓] 刷新失败，按未知持仓处理: {e}")
+            return {}
+
+    holdings = refresh_positions(force=True)
+    execution_rows = load_trade_executions(date_prefix=today)
+    executed_by_alert = load_executed_shares_by_alert(execution_rows)
+    # 重启后用“当前剩余 + 已登记卖出”还原最近基准；没有流水时不能把当前股数冒充原始计划股数。
+    sold_by_code = {}
+    for row in execution_rows:
+        code = normalize_code(row.get("code"), "stock")
+        if code:
+            sold_by_code[code] = sold_by_code.get(code, 0) + int(row.get("shares") or 0)
+    for code, holding in holdings.items():
+        if code in sold_by_code:
+            baseline_shares[code] = holding["shares"] + sold_by_code[code]
+        else:
+            baseline_shares.pop(code, None)
+
+    # 触发状态按“参数文件内容 + 日期”持久化，重启不重复轰炸；不是成交状态。
+    plan_raw = json.dumps(params, ensure_ascii=False, sort_keys=True)
+    plan_hash = hashlib.sha1(plan_raw.encode("utf-8")).hexdigest()[:12]
+    state_dir = os.path.join("data", "monitor_state")
+    os.makedirs(state_dir, exist_ok=True)
+    fired_state_path = os.path.join(state_dir, f"fired_{today}_{meta_date or 'unknown'}_{plan_hash}.json")
+    state_loaded = False
+    if not args.test and os.path.exists(fired_state_path):
+        try:
+            with open(fired_state_path, "r", encoding="utf-8") as f:
+                state = json.load(f)
+                fired = set(state.get("fired") or [])
+                saved_baselines = state.get("baseline_shares") or {}
+                for code, shares in saved_baselines.items():
+                    if code in holdings and code not in sold_by_code:
+                        baseline_shares[code] = int(shares)
+                state_loaded = True
+            print(f"[状态] 已恢复 {len(fired)} 条提醒状态（仅防重复，不代表已成交）")
+        except Exception as e:
+            print(f"[状态] 读取失败，本次重新提醒: {e}")
+
+    def save_fired_state():
+        if args.test:
+            return
+        try:
+            tmp = fired_state_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"date": today, "plan_date": meta_date, "fired": sorted(fired),
+                           "baseline_shares": baseline_shares,
+                           "note": "仅表示已提醒，不代表用户已执行或成交"}, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, fired_state_path)
+        except Exception as e:
+            print(f"[状态] 保存失败: {e}")
+
+    if not state_loaded:
+        # 首次运行只把当前股数作为本次计划基准；若用户此前已手动减仓，需登记成交或人工核对。
+        baseline_shares.update((code, item["shares"]) for code, item in holdings.items()
+                               if code not in sold_by_code and code not in baseline_shares)
 
     window_start, window_end = cfg.get("run_window") or ["09:15", "16:00"]
 
@@ -1166,12 +1350,61 @@ def run(params, cfg, args):
     if market_hist:
         print(f"[历史] 近{len(market_hist)}日两市成交额（亿）: {[x['amount_yi'] for x in market_hist[-5:]]}")
 
+    stale_validated = False
+
+    def validate_loaded_alerts(quotes, log_f=None):
+        """旧版JSON没有生成时校验：首轮用昨收检查已越过的价格阈值。
+
+        只停用普通 price_above/price_below；真正的 cross_* 仍等待穿越。
+        不修改磁盘上的计划文件，停用原因只在本次进程内生效。
+        """
+        nonlocal alerts, stale_validated
+        if stale_validated:
+            return
+        stale_validated = True
+        for alert in alerts:
+            if alert.get("enabled") is False or alert.get("validation_warning"):
+                continue
+            cond = alert.get("condition") or {}
+            ctype = cond.get("type")
+            if ctype not in ("price_above", "price_below"):
+                continue
+            q = quotes.get(alert.get("code"))
+            ref = _f((q or {}).get("prev_close"))
+            value = _f(cond.get("value"))
+            if ref is None or ref <= 0 or value is None:
+                continue
+            crossed = ((ctype == "price_above" and value <= ref) or
+                       (ctype == "price_below" and value >= ref))
+            if not crossed:
+                continue
+            alert["enabled"] = False
+            alert["validation_warning"] = (
+                f"警报价{value}已被昨收{ref}越过；旧方向条件会立即成立，"
+                "本次运行已停用，需按当前价格结构重估，不代表原动作仍应执行"
+            )
+            print(f"[警告] 停用已越过阈值的旧警报 {alert.get('name')} {value}: {alert['validation_warning']}")
+            if log_f:
+                aid = alert.get("id") or f"{alert.get('group')}|{alert.get('name')}"
+                log_f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] 停用旧警报 {aid}: {alert['validation_warning']}\n")
+                log_f.flush()
+
     def evaluate_pass(now_dt, log_f, quiet=False):
-        nonlocal half_snapshot, daily, tech, amount_log
+        nonlocal half_snapshot, daily, tech, amount_log, executed_by_alert
         m = now_minute(now_dt)
         quotes = fetch_quotes(all_codes)
         if not quotes:
             return
+        validate_loaded_alerts(quotes, log_f)
+        for code, q in quotes.items():
+            try:
+                day_high = _f(q.get("high")) or 0
+                last = _f(q.get("price")) or 0
+                candidate = max(day_high, last)
+                if candidate > 0:
+                    peak_prices[code] = max(peak_prices.get(code, 0), candidate)
+            except Exception:
+                continue
         market_amount = fetch_market_amount(quotes, market_codes)
         if not quiet:
             if market_amount is not None:
@@ -1197,10 +1430,32 @@ def run(params, cfg, args):
                 print(f"[半日] 错过午盘快照，用当前成交额近似 {half_snapshot} 亿")
 
         ctx = Context(now_dt, quotes, market_codes, market_amount, market_hist,
-                      amount_log, prev_price, daily, tech, half_snapshot)
+                      amount_log, prev_price, daily, tech, half_snapshot, peak_prices)
+        holdings = refresh_positions()
+        # 成交登记可能发生在监控运行期间，按文件大小/修改时间低成本刷新流水。
+        try:
+            execution_mtime = os.path.getmtime(os.path.join("data", "trade_executions.jsonl"))
+        except OSError:
+            execution_mtime = None
+        if execution_mtime != getattr(evaluate_pass, "_execution_mtime", None):
+            execution_rows = load_trade_executions(date_prefix=now_dt.strftime("%Y-%m-%d"))
+            executed_by_alert = load_executed_shares_by_alert(execution_rows)
+            evaluate_pass._execution_mtime = execution_mtime
 
         for alert in alerts:
             aid = alert.get("id") or f"{alert.get('group')}|{alert.get('name')}|{alert.get('condition')}"
+            alert_key = f"{plan_hash}|{aid}"
+            plan = alert.get("action_plan") or parse_action_plan(alert.get("action"), alert.get("reason"))
+            code = alert.get("code")
+            holding = holdings.get(code) if code else None
+            if code and plan.get("side") == "sell" and holding is not None and holding["shares"] <= 0:
+                if args.test and not quiet:
+                    print(f"  · 已无持仓 [{aid}] {alert.get('name', '')} -> 不重复卖出提醒；如实际仍持有请先更正成交")
+                continue
+            if alert.get("enabled") is False:
+                if args.test and not quiet:
+                    print(f"  · 已停用 [{aid}] {alert.get('name', '')} -> {alert.get('validation_warning', '阈值已失效，需重新评估')}")
+                continue
             ctype = alert.get("condition", {}).get("type")
             if ctype not in CONDITION_TYPES:
                 continue
@@ -1217,11 +1472,11 @@ def run(params, cfg, args):
                 elif not in_window(now_dt, window):
                     continue
             # once 去重
-            if alert.get("once", False) and aid in fired:
+            if alert.get("once", False) and alert_key in fired:
                 continue
             # cooldown 去重
             cd = int(alert.get("cooldown") or 0)
-            if cd > 0 and aid in last_fired and (time.time() - last_fired[aid]) < cd:
+            if cd > 0 and alert_key in last_fired and (time.time() - last_fired[alert_key]) < cd:
                 continue
 
             fired_now, detail = evaluate_alert(alert, ctx)
@@ -1229,14 +1484,29 @@ def run(params, cfg, args):
                 mark = "✅ 触发" if fired_now else "· 未触发"
                 print(f"  {mark} [{aid}] {alert.get('name', '')} -> {detail}")
             if fired_now:
-                msg = build_message(alert, detail)
+                execution_context = None
+                if holding is not None:
+                    execution_context = {
+                        "current_shares": holding["shares"],
+                        "baseline_shares": baseline_shares.get(code),
+                        "executed_shares": executed_by_alert.get(aid, 0),
+                        "stale": False,
+                    }
+                elif code and plan.get("side") == "sell":
+                    execution_context = {
+                        "current_shares": None,
+                        "baseline_shares": None,
+                        "stale": True,
+                    }
+                msg = build_message(alert, detail, execution_context)
                 print(f"\n*** 触发 [{now_dt:%H:%M:%S}] {aid} ***\n{msg}\n")
                 if log_f:
                     log_f.write(f"[{now_dt:%Y-%m-%d %H:%M:%S}] 触发 {aid}: {msg}\n")
                     log_f.flush()
-                popup.notify(f"盯盘提醒 - {alert.get('name', '')}", msg)
-                fired.add(aid)
-                last_fired[aid] = time.time()
+                popup.notify(f"盯盘复核 - {alert.get('name', '')}", msg)
+                fired.add(alert_key)
+                last_fired[alert_key] = time.time()
+                save_fired_state()
 
         # 更新前值（用于 cross_* 判断）
         for c, q in quotes.items():

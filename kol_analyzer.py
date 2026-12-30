@@ -1,4 +1,5 @@
 import os
+import re
 import json
 from datetime import datetime, timedelta
 from date_utils import get_current_analysis_date, ensure_archive_folder, print_date_info, get_friday_date_for_weekend, get_next_trading_day
@@ -13,7 +14,7 @@ from wechat_push import push_to_wechat
 from cookie_validator import perform_unified_login
 from backtest_analyzer import load_latest_backtest_stats, format_backtest_summary_for_prompt
 from market_breadth import run_market_breadth_analysis
-from fund_flow_analysis import run_fund_flow_analysis
+from fund_flow_analysis import run_fund_flow_analysis, format_stock_fund_flow_summary
 from sector_volume_monitor import run_sector_volume_analysis
 from momentum_analyzer import run_position_relative_strength, format_relative_strength_report
 from signal_knowledge_base import format_kb_summary_for_prompt, record_signals_from_analysis, update_signal_outcomes
@@ -201,6 +202,7 @@ class KOLAnalyzer:
         try:
             risk_data = timed("持仓组合风险分析", calculate_portfolio_risk)
             if risk_data:
+                self._portfolio_risk_data = risk_data
                 risk_report = format_portfolio_risk_report(risk_data)
                 combined_content += f"=== 持仓组合风险分析 ===\n{risk_report}\n\n"
                 print("已注入持仓组合风险分析到合并prompt")
@@ -212,7 +214,16 @@ class KOLAnalyzer:
             positions_for_fund = load_positions()
             fund_flow_report = timed("资金面分析", run_fund_flow_analysis, positions_for_fund)
             if fund_flow_report:
+                self._fund_flow_report = fund_flow_report
                 combined_content += f"=== 资金面分析（行业/概念/个股资金流+两融） ===\n{fund_flow_report}\n\n"
+                fund_report_path = os.path.join(
+                    self.archive_folder, f"资金面分析报告_{self.current_date}.txt"
+                )
+                try:
+                    with open(fund_report_path, "w", encoding="utf-8") as f:
+                        f.write(fund_flow_report)
+                except Exception as save_err:
+                    print(f"保存资金面报告失败（不影响主流程）: {save_err}")
                 print("已注入资金面分析到合并prompt")
         except Exception as e:
             print(f"资金面分析失败（不影响主流程）: {e}")
@@ -301,9 +312,18 @@ class KOLAnalyzer:
                     "5. 不使用“核心50%+卫星25%+现金25%”等互相冲突的多套仓位表述；只给一套总仓位区间、"
                     "上限和各方向占组合仓位。无可靠依据时降低仓位或写不参与，不强行推荐标的。\n"
                     "6. 除价格监控表外，正文不得重复具体价格、目标价或止损价；这些由自动盯盘表承载。\n"
-                    "7. 明确区分事实、推断和条件。数据缺失就写缺失，不把失效的北向资金等数据当作有效依据。\n"
+                    "7. 明确区分事实、推断和条件。数据缺失就写缺失，不把失效的北向资金、"
+                    "获取失败的个股资金流或KOL对主力的猜测当作有效依据；"
+                    "关键行情/资金证据必须核对数据日期，报告生成时间不等于行情日期。\n"
                     "8. 开头必须先给明确的基准 Go/No-Go，不要写“若…则Go、否则No-Go”式条件句；"
-                    "适用条件与失效边界放到“执行边界”。不得使用占位符或模棱两可。"
+                    "适用条件与失效边界放到“执行边界”。不得使用占位符或模棱两可。\n"
+                    "9. 持仓裁决分四层：账户集中度与风险预算、中期基本面、当日量价/资金、原计划触发状态。"
+                    "不得因单日上涨就断言基本面反转，也不得无视新增放量和资金证据重复旧结论；"
+                    "减仓若仅为降低集中度，应明确这是风险管理而非预测下跌。\n"
+                    "10. 制定新价格警报前必须对照最新收盘价/报价、均线、支撑阻力和ATR。"
+                    "若上方减仓价已低于或等于最新价，或下方止损价已高于或等于最新价，"
+                    "不得再写成等待触及的反弹阻力/跌破支撑；应明确“原阈值已越过，需按当前结构重估”，"
+                    "不得为了维持原计划编造新价位。组合权重必须使用风险报告注明的分母。"
                 ),
                 userprompt=(
                     f"以下是来自三大平台的投资分析与动量数据，请汇编成【明日作战计划】（而非分析报告）：\n\n"
@@ -335,8 +355,13 @@ class KOLAnalyzer:
                     "候选标的每个最多保留买入与失效两条；删除非核心、重复和依据不足的价位，全表最多15行。"
                     "这是全篇唯一允许出现具体价格的地方。\n"
                     "表格四列必须满足以下硬性要求：\n"
-                    "- 触发动作：只用确定性动作词并带具体量化，禁止\"观察/关注/参考/确认/待命\"等无操作含义的词；\n"
-                    "  动作词限 买入/加仓/减仓/清仓/止损/止盈/持有，且必须带比例或价格，如\"止损离场\"\"减仓50%\"\"加仓至3%\"\"清仓\"\"止盈离场\"。\n"
+                    "- 触发动作：写成“人工复核后的预案”，不是自动交易指令。区分首批、跟进和失效保护，"
+                    "每批只写本批比例或目标仓位，禁止把未拆分的“减仓50%”作为一次性立即动作。\n"
+                    "  持仓减仓优先写成“首批减仓原持仓15%”“确认后再减原持仓15%”“跌破失效位则清仓剩余”；"
+                    "若使用“减仓至X%/加仓至X%”，明确这是目标组合权重，不是股数比例。"
+                    "比例必须来自风险预算、持仓集中度和流动性，不得机械套用固定数字。\n"
+                    "  只有支撑/趋势失效时才使用“清仓剩余/止损离场”；单纯触及阻力或浮盈回撤不得直接等同基本面清仓。\n"
+                    "  动作词限 买入/加仓/减仓/清仓/止损/止盈/持有，并带批次、比例或目标仓位。\n"
                     "- 监控原因：必须明确方向——上方用\"阻力/高点/高位\"，下方用\"支撑/下沿/低点/低位\"，如\"跌破波段低点支撑\"\"触及20日高点阻力\"。\n"
                     "- 标的列：个股/ETF必须在名称后附6位代码（程序据此定位行情），指数写名称即可。\n"
                     "  标的 | 警报价 | 触发动作 | 监控原因\n"
@@ -377,9 +402,11 @@ class KOLAnalyzer:
                 )
                 if monitor_file:
                     # 解析不到任何条件时不推送空参数（此前建议正文被截断曾导致 0 条 alerts 仍照推）
+                    monitor_payload = None
                     try:
                         with open(monitor_file, "r", encoding="utf-8") as mf:
-                            n_alerts = len(json.load(mf).get("alerts") or [])
+                            monitor_payload = json.load(mf)
+                            n_alerts = len(monitor_payload.get("alerts") or [])
                     except Exception:
                         n_alerts = -1
                     if n_alerts == 0:
@@ -387,6 +414,25 @@ class KOLAnalyzer:
                     else:
                         self._monitor_params_path = monitor_file
                         print(f"盯盘参数已生成: {monitor_file}（{n_alerts} 条条件）")
+
+                    # 将程序复核结果同步到保存/推送的正文，避免正文仍催促执行已停用的旧动作。
+                    warnings = ((monitor_payload or {}).get("meta", {})
+                                .get("price_validation", {}).get("warnings") or [])
+                    if warnings:
+                        review_note = (
+                            "\n\n## 程序价格复核（优先于上方旧阈值）\n"
+                            "以下警报价已被最近收盘价越过，对应普通价格条件会立即成立，"
+                            "盯盘文件已停用；原动作必须结合最新量价和风险预算重新评估，"
+                            "不得按“反弹触及阻力/跌破支撑”机械执行：\n- "
+                            + "\n- ".join(warnings)
+                        )
+                        merged_advice += review_note
+                        self._merged_advice = merged_advice
+                        with open(merged_advice_path, "w", encoding="utf-8") as f:
+                            f.write(f"综合投资建议 - {self.current_date}\n")
+                            f.write(f"生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+                            f.write("=" * 50 + "\n\n")
+                            f.write(merged_advice)
             except Exception as e:
                 print(f"生成盯盘参数失败（不影响主流程）: {e}")
             
@@ -656,8 +702,12 @@ class KOLAnalyzer:
         Returns:
             list: messages 列表
         """
-        context_parts = []
-        
+        context_parts = [
+            f"【时钟与数据基准】当前对话时间：{datetime.now():%Y-%m-%d %H:%M:%S}；"
+            f"本次归档分析数据日：{self.current_date}。"
+            "归档中的价格、资金、新闻均可能早于当前对话，必须查看各自日期，不得称为“今日实时”。"
+        ]
+
         # 各平台原始建议
         if result.get("bili_advice"):
             context_parts.append(f"【B站投资建议】\n{result['bili_advice']}")
@@ -685,15 +735,38 @@ class KOLAnalyzer:
         if market_report:
             context_parts.append(f"【市场宽度分析】\n{market_report}")
         
-        # 持仓组合风险
-        try:
-            risk_data = calculate_portfolio_risk()
-            if risk_data:
-                risk_report = format_portfolio_risk_report(risk_data)
-                context_parts.append(f"【持仓组合风险分析】\n{risk_report}")
-        except Exception:
-            pass
-        
+        # 持仓组合风险（复用合并阶段缓存；旧结果若缺少总资产字段则重算）
+        risk_data = getattr(self, "_portfolio_risk_data", None)
+        if not risk_data or "total_assets" not in risk_data:
+            try:
+                risk_data = calculate_portfolio_risk()
+                self._portfolio_risk_data = risk_data
+            except Exception as e:
+                print(f"对话加载组合风险失败: {e}")
+                risk_data = None
+        if risk_data:
+            context_parts.append(
+                "【持仓组合风险分析】\n" + format_portfolio_risk_report(risk_data)
+            )
+
+        # 资金面报告：此前只进入每日合并建议，对话上下文遗漏，导致被追问时无数据可依。
+        fund_report = getattr(self, "_fund_flow_report", None)
+        if not fund_report:
+            fund_path = os.path.join(self.archive_folder, f"资金面分析报告_{self.current_date}.txt")
+            if os.path.exists(fund_path):
+                try:
+                    with open(fund_path, "r", encoding="utf-8") as f:
+                        fund_report = f.read()
+                except Exception:
+                    fund_report = None
+        if fund_report:
+            context_parts.append(f"【资金面分析｜注意各项真实日期与口径】\n{fund_report}")
+        else:
+            context_parts.append(
+                "【资金面分析】本次对话未加载到完整资金报告。"
+                "个股资金流只能使用每轮按需查询结果；未查询或查询失败均属于未验证，不得猜测。"
+            )
+
         # 持仓匹配分析
         match_path = os.path.join(self.archive_folder, f"持仓匹配分析_{self.current_date}.txt")
         if os.path.exists(match_path):
@@ -743,10 +816,31 @@ class KOLAnalyzer:
         context_text = "\n\n---\n\n".join(context_parts) if context_parts else "暂无分析数据"
         
         system_msg = (
-            "你是首席投资策略官，拥有20年多资产配置经验。"
-            "以下是今日的全部分析报告和数据，作为你回答问题的背景知识。"
-            "用户会基于这些报告继续提问，请结合背景数据给出精准、可操作的回答。"
-            "回答时可以直接引用报告中的具体数据和价格，不需要重复整个报告。"
+            "你是首席投资策略官，负责基于证据维护持仓与交易计划，而不是为既有观点辩护。\n"
+            "【证据与时间】\n"
+            "1. 每条数据先看日期、时间、来源和口径。背景中的作战计划是历史预案，"
+            "不是当前事实；新闻、KOL观点和昨日资金流不能证明今日盘中仍在流入或上涨。\n"
+            "2. 每轮用户消息可能附带【本轮实时证据】。涉及现价、涨跌、量能、资金、"
+            "是否突破/跌破时，只能优先使用本轮证据；没有对应数据就明确写“未获取/未验证”，"
+            "不得凭用户一句“持续拉涨”或旧报告推断主力行为。\n"
+            "3. 资金面必须区分东财主力、新浪netamount、成交额和量价承接，不得混称。"
+            "单日净流入、板块上涨、新闻提及均不等于持续建仓或基本面反转。\n"
+            "【决策逻辑】\n"
+            "4. 把“账户集中度/风险预算”“中期基本面”“当日价格与资金”“原交易计划”分开裁决。"
+            "减仓可以是风险管理，不必证明股价必跌；上涨也不自动证明反转。"
+            "不得仅为了执行旧计划，把已被现价越过的价位称为“反弹目标/阻力”。\n"
+            "5. 若用户指出踏空或判断错误，先核对事实和原计划触发条件，再说明哪条证据改变、"
+            "哪条仍未改变；不得机械重复原结论，也不得因情绪从清仓直接翻为追涨。\n"
+            "6. 给出动作时写清：当前事实、不变的风险、触发/失效条件、分批数量或比例。"
+            "信息不足时允许只给观察清单和需要补取的数据，不编造目标价、支撑位、仓位或确定性。\n"
+            "7. 权重必须区分“占账户总资产”和“占证券市值/权益仓内部”；现金未录入时明确分母限制。"
+            "低总仓位不等于持仓分散：若某标的占证券市值很高，仍须提示权益仓内部集中风险。"
+            "历史股票等权回撤/Beta不得称为真实账户表现。\n"
+            "8. 不承诺收益，不把风险管理建议表述为自动交易指令；最后用简短的“结论/证据缺口/动作边界”回答。\n"
+            "9. 用户表示已成交时，先核对实际成交股数、均价和持仓是否已更新。口头“减仓50%”"
+            "不足以计算精确剩余权重、现金比例或盈亏；未取得成交回报前，不得断言“组合更健康”"
+            "“风险已解除”或“现金约多少”，也不得把原计划比例再次套用到剩余仓位。"
+            "应提示用 position_manager.py sell 登记真实成交，再按新持仓制定后续保护方案。"
         )
         
         messages = [
@@ -758,6 +852,168 @@ class KOLAnalyzer:
             messages.append({"role": "assistant", "content": merged})
         
         return messages
+
+    def _extract_chat_targets(self, user_input, positions, conversation_context=None):
+        """从持仓与用户提问中识别本轮需要核验行情的标的。
+
+        只做名称/代码匹配，不猜测“机器人”等行业主题对应哪只股票；
+        主题级数据由已有板块报告回答，缺失时明确说明。
+        """
+        targets = []
+        seen = set()
+        # 允许“它/这只票/资金面呢”等省略主语的追问继承最近用户问题中的标的；
+        # 不扫描助手长回答，避免多标的回答错误继承；历史价格也不会作为当前证据。
+        query_text = "\n".join((conversation_context or [])[-2:] + [user_input or ""])
+
+        def add(code, name, kind, focus=False):
+            code = str(code or "").strip()
+            key = code.lower()
+            if not code or code == "000000" or "现金" in str(name):
+                return None
+            if key in seen:
+                target = next(t for t in targets if t["code"].lower() == key)
+                target["focus"] = target.get("focus", False) or focus
+                return target
+            seen.add(key)
+            target = {"code": code, "name": name or code, "kind": kind, "focus": focus}
+            targets.append(target)
+            return target
+
+        for group, kind in (("stocks", "stock"), ("indices", "etf")):
+            for p in positions.get(group, []) or []:
+                add(p.get("code"), p.get("name"), kind)
+
+        # 用户明确给出的6位代码；已知指数名称优先消除 000688/000300 等歧义。
+        from market_symbols import normalize, is_etf_code
+        from generate_monitor_params import find_target
+        known_code, known_kind, known_name = find_target(query_text)
+        if known_code:
+            add(normalize(known_code, known_kind), known_name or known_code,
+                known_kind or "stock", focus=True)
+        for code6 in re.findall(r"(?<!\d)(\d{6})(?!\d)", user_input or ""):
+            if known_code == code6 and known_kind:
+                kind = known_kind
+            else:
+                kind = "etf" if is_etf_code(code6) else "stock"
+            add(normalize(code6, kind), code6, kind, focus=True)
+
+        # 从当前归档报告动态补充“名称(代码)”别名，支持询问计划中的候选股；
+        # 不把任何具体股票名称或案例写死到识别规则中。
+        alias_texts = []
+        for filename in (f"综合投资建议_{self.current_date}.txt",
+                         f"动量分析报告_{self.current_date}.txt"):
+            path = os.path.join(self.archive_folder, filename)
+            try:
+                if os.path.exists(path):
+                    with open(path, "r", encoding="utf-8") as f:
+                        alias_texts.append(f.read())
+            except Exception:
+                pass
+        for text in alias_texts:
+            for match in re.finditer(
+                r"([\u4e00-\u9fa5A-Za-z][\u4e00-\u9fa5A-Za-z0-9]{1,15})\s*"
+                r"[（(]\s*((?:sh|sz|bj)?\d{6})\s*[)）]", text
+            ):
+                alias_name, raw_code = match.group(1), match.group(2)
+                if alias_name not in query_text:
+                    continue
+                code6 = re.search(r"\d{6}", raw_code).group(0)
+                _, alias_kind, _ = find_target(alias_name)
+                if not alias_kind:
+                    if is_etf_code(code6) or "ETF" in alias_name.upper():
+                        alias_kind = "etf"
+                    elif code6.startswith("399") or "指数" in alias_name:
+                        alias_kind = "index"
+                    else:
+                        alias_kind = "stock"
+                add(normalize(raw_code, alias_kind), alias_name, alias_kind, focus=True)
+
+        # 对话中提到的持仓名称（如“牧原还能拿吗”）。
+        for group, kind in (("stocks", "stock"), ("indices", "etf")):
+            for p in positions.get(group, []) or []:
+                name = str(p.get("name") or "")
+                short_name = re.sub(r"(股份|集团|黄金|科技|实业|etf|ETF)$", "", name)
+                if name and name in query_text:
+                    add(p.get("code"), name, kind, focus=True)
+                elif len(short_name) >= 2 and short_name in query_text:
+                    add(p.get("code"), name, kind, focus=True)
+        return targets
+
+    def _build_live_evidence(self, user_input, positions, force_fund=False,
+                             conversation_context=None):
+        """每轮问答前刷新行情；资金问题按需查询真实交易日资金流。
+
+        任何数据源失败都转化为模型可见的“未验证”，不能静默省略。
+        """
+        targets = self._extract_chat_targets(user_input, positions, conversation_context)
+        if not targets:
+            return "【本轮实时证据】未识别到具体个股/ETF；不提供标的级实时结论。"
+
+        from market_monitor import fetch_quotes
+        from momentum_analyzer import get_stock_kline, get_index_kline
+
+        quotes = {}
+        try:
+            quotes = fetch_quotes([t["code"] for t in targets]) or {}
+        except Exception as e:
+            print(f"对话实时行情刷新失败: {e}")
+
+        lines = [f"抓取时间：{datetime.now():%Y-%m-%d %H:%M:%S}（以每条行情自带日期时间为准）"]
+        today = datetime.now().strftime("%Y-%m-%d")
+        focused = [t for t in targets if t.get("focus")]
+        # 未点名具体标的时才对全部持仓补日K；点名时只深入分析所问标的。
+        detail_targets = focused or targets
+        detail_codes = {t["code"].lower() for t in detail_targets}
+        for t in targets:
+            code, name = t["code"], t["name"]
+            q = quotes.get(code)
+            if not q or not q.get("price"):
+                lines.append(f"- {name}({code})：本轮实时行情未获取；不得沿用旧价分析盘中是否触发。")
+                continue
+            price = float(q["price"])
+            prev_close = float(q.get("prev_close") or 0)
+            pct = (price / prev_close - 1) * 100 if prev_close > 0 else None
+            quote_time = f"{q.get('date') or '日期未知'} {q.get('time') or '时间未知'}"
+            stale_note = "" if q.get("date") == today else "（非今日报价，可能为最近收盘）"
+            amount_yi = float(q.get("amount") or 0) / 1e8
+            line = (
+                f"- {q.get('name') or name}({code})：{price:.3f}元，"
+                f"涨跌幅{pct:+.2f}%，开{q.get('open')} / 高{q.get('high')} / 低{q.get('low')}，"
+                f"成交额{amount_yi:.2f}亿元；报价时间{quote_time}{stale_note}"
+            )
+
+            # 用最近日K补充20日量能参照。盘中最后一根日K可能包含当日累计量，
+            # 因此只作为粗略参照，不把它等同于实时量比。
+            if code.lower() not in detail_codes:
+                lines.append(line)
+                continue
+            try:
+                df = get_stock_kline(code, days=45) if t["kind"] == "stock" else get_index_kline(code, days=45)
+                if df is not None and len(df) >= 21 and "成交量" in df.columns:
+                    volumes = df["成交量"].astype(float).tolist()
+                    avg20 = sum(volumes[-21:-1]) / 20
+                    last_date = str(df["日期"].iloc[-1])[:10] if "日期" in df.columns else "未知"
+                    if avg20 > 0:
+                        line += f"；日K最新日期{last_date}，最新成交量/此前20日均量={volumes[-1] / avg20:.2f}倍（非实时量比）"
+            except Exception:
+                pass
+            lines.append(line)
+
+        need_fund = force_fund or any(k in (user_input or "") for k in (
+            "资金", "主力", "流入", "流出", "吸筹", "出逃", "量能", "放量", "缩量"
+        ))
+        if need_fund:
+            lines.append("【个股资金流按需核验｜不同口径不可混用】")
+            for t in detail_targets:
+                if t["kind"] != "stock":
+                    continue
+                try:
+                    lines.append(format_stock_fund_flow_summary(t["code"], t["name"], days=5))
+                except Exception as e:
+                    lines.append(f"- {t['name']}({t['code']})：资金流未验证（{e}）")
+        else:
+            lines.append("本轮未查询个股资金净流入（问题未涉及或无需据此判断）；不得声称主力持续流入/流出。")
+        return "\n".join(lines)
 
     def interactive_chat(self, result):
         """交互式对话模式
@@ -777,7 +1033,8 @@ class KOLAnalyzer:
         
         if result.get("merged_advice"):
             print("\n今日综合投资建议已生成，你可以基于上述建议继续提问。")
-        
+
+        chat_user_inputs = []
         while True:
             try:
                 user_input = input("\n你: ").strip()
@@ -791,16 +1048,40 @@ class KOLAnalyzer:
                 print("退出对话模式")
                 break
             
-            messages.append({"role": "user", "content": user_input})
-            
+            latest_risk_text = ""
+            try:
+                positions = load_positions()
+                # 成交登记可能发生在对话期间；最新快照只随本轮发送并覆盖旧权重。
+                try:
+                    fresh_risk = calculate_portfolio_risk(positions)
+                    if fresh_risk:
+                        self._portfolio_risk_data = fresh_risk
+                        latest_risk_text = (
+                            "\n\n【最新持仓组合风险｜优先于归档旧权重】\n"
+                            + format_portfolio_risk_report(fresh_risk)
+                        )
+                except Exception as risk_err:
+                    print(f"刷新持仓风险失败: {risk_err}")
+                live_evidence = self._build_live_evidence(
+                    user_input, positions, conversation_context=chat_user_inputs[-2:]
+                )
+            except Exception as e:
+                live_evidence = f"【本轮实时证据】刷新失败：{e}；涉及当前盘中状态时必须声明未验证。"
+
+            # 原始问题保留在历史；证据只随本轮发送，避免旧快照在后续轮次被反复引用。
+            outgoing_messages = messages + [{
+                "role": "user",
+                "content": f"{user_input}\n\n{live_evidence}{latest_risk_text}",
+            }]
+
             print("\n策略官: ", end="", flush=True)
             try:
-                reply = deepseek_chat(messages, temperature=0.3, max_tokens=4096, stream=True)
+                reply = deepseek_chat(outgoing_messages, temperature=0.2, max_tokens=4096, stream=True)
+                messages.append({"role": "user", "content": user_input})
                 messages.append({"role": "assistant", "content": reply})
+                chat_user_inputs.append(user_input)
             except Exception as e:
                 print(f"\n对话出错: {e}")
-                # 移除失败的用户消息
-                messages.pop()
 
 
 if __name__ == "__main__":

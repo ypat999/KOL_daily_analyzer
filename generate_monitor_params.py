@@ -71,18 +71,47 @@ def _num(text):
 
 
 def find_target(text):
-    """在文本中找标的，返回 (code, kind, name)；找不到返回 (None, None, None)"""
-    m = re.search(r"(?<!\d)([036]\d{5})(?!\d)", text)
-    if m:
-        return m.group(1), "stock", None
+    """在文本中找标的，返回 (code, kind, name)；找不到返回 (None, None, None)。
+
+    已知指数名称必须先于裸代码判断：000688/000300 等与深市股票代码段存在归属歧义，
+    旧逻辑一见6位数字就返回 stock，导致科创50被规范化成 sz000688。
+    """
+    from market_symbols import is_etf_code
+
+    code_match = re.search(r"(?<!\d)(\d{6})(?!\d)", text)
+    explicit_code = code_match.group(1) if code_match else None
+
+    def with_explicit_code(name, known_kind):
+        """括号/文本中的明确6位代码优先；名称只用于消除指数与ETF歧义。"""
+        if not explicit_code:
+            return None
+        if is_etf_code(explicit_code) or "ETF" in str(name).upper():
+            kind = "etf"
+        elif known_kind == "index" or "指数" in str(name):
+            kind = "index"
+        else:
+            # “黄金”等别名可能是 code 为空的 market 项，不能丢掉明确股票代码。
+            kind = "stock"
+        # 名称由调用方从完整表格单元格保留，避免“黄金”等短别名覆盖“赤峰黄金”。
+        return explicit_code, kind, None
+
     for name, (code, kind) in SYMBOL_TABLE.items():
         if name in text:
+            explicit = with_explicit_code(name, kind)
+            if explicit:
+                return explicit
             return code, kind, name
     # 简称别名兜底（须在全名匹配之后，避免"上证50"被"上证"抢占）
     for short, full in SHORT_ALIAS.items():
         if short in text:
             code, kind = SYMBOL_TABLE[full]
+            explicit = with_explicit_code(full, kind)
+            if explicit:
+                return explicit
             return code, kind, full
+
+    if explicit_code:
+        return with_explicit_code(None, "index" if "指数" in text else "stock")
     return None, None, None
 
 
@@ -115,6 +144,160 @@ def classify_action(action_text):
     if any(k in a for k in ("低吸", "建仓", "回踩", "反抽")):
         return "price_below"
     return "price_above"
+
+
+def parse_action_plan(action, reason=""):
+    """把自然语言动作解析为结构化执行语义。
+
+    只描述“人工复核后的计划”，不代表程序会下单，也不代表弹窗时已成交。
+    三种百分比严禁混用：
+    - 减仓50%：基准持仓股数的50%（本模块记为 baseline fraction）；
+    - 清仓/卖出剩余：当前实际剩余股数的100%；
+    - 减仓/加仓至5%：目标组合权重5%，不是持仓股数的5%。
+    """
+    text = str(action or "").strip()
+    if not text:
+        text = str(reason or "").strip()
+
+    if re.search(r"清仓|全部卖出|卖出剩余|止损离场|止损出局", text):
+        return {
+            "side": "sell", "intent": "exit", "fraction": 1.0,
+            "fraction_base": "remaining", "stage": "protection",
+            "review_before_order": True,
+            "note": "退出当前剩余持仓；若未持仓，仅视为候选逻辑失效提醒",
+        }
+
+    # “减仓至/降到10%”是目标仓位，必须先于“减仓50%”解析。
+    m = re.search(r"(?:减仓|仓位调整|调整)\s*(?:至|到)\s*(\d+(?:\.\d+)?)\s*%", text)
+    if not m:
+        m = re.search(r"(?:降至|降到)\s*(\d+(?:\.\d+)?)\s*%", text)
+    if m:
+        return {
+            "side": "sell", "intent": "reduce_to_target",
+            "target_weight_pct": float(m.group(1)),
+            "fraction_base": "target_portfolio_weight", "stage": "target",
+            "review_before_order": True,
+            "note": "目标组合权重，不是卖出当前持仓的对应百分比；股数需按最新总资产和现价另算",
+        }
+
+    stage = "unspecified"
+    if re.search(r"首批|试探|第一笔|先减", text):
+        stage = "first"
+    elif re.search(r"再减|跟进|确认|第二笔|第三笔|剩余", text):
+        stage = "followup"
+
+    # 明确写“剩余仓位的一半”时，基数是当前剩余，不是计划开始时的原始持仓。
+    if re.search(r"(?:减仓|减掉|卖出).{0,16}?(?:剩余|剩下).{0,10}?一半", text):
+        return {
+            "side": "sell", "intent": "reduce", "fraction": 0.5,
+            "fraction_base": "remaining", "stage": stage,
+            "review_before_order": True,
+            "note": "按触发时实际剩余持仓的一半计算，不是原始持仓的一半",
+        }
+
+    range_match = re.search(
+        r"减仓\s*(\d+(?:\.\d+)?)\s*%?\s*[-—~至]\s*(\d+(?:\.\d+)?)\s*%", text
+    )
+    if range_match:
+        lo, hi = float(range_match.group(1)), float(range_match.group(2))
+        return {
+            "side": "sell", "intent": "reduce", "fraction": lo / 100.0,
+            "fraction_low": lo / 100.0, "fraction_high": hi / 100.0,
+            "fraction_base": "baseline", "stage": stage,
+            "review_before_order": True,
+            "note": f"本批计划区间{lo:g}%-{hi:g}%，需人工选择，不能只按下限自动给出唯一股数",
+        }
+
+    m = re.search(r"(?:减仓|再减|先减|减掉|卖出)(?:当前|剩余|剩下|原|原始)?(?:仓位|持仓)?(?:的)?\s*(\d+(?:\.\d+)?)\s*%", text)
+    if m:
+        segment = text[max(0, m.start() - 8):m.end()]
+        base = "remaining" if re.search(r"剩余|剩下", segment) else "baseline"
+        return {
+            "side": "sell", "intent": "reduce",
+            "fraction": float(m.group(1)) / 100.0,
+            "fraction_base": base, "stage": stage,
+            "review_before_order": True,
+            "note": ("按当前剩余持仓计算" if base == "remaining" else
+                     "按监控计划基准持仓计算的本批比例；不是再卖当前剩余仓位的同一比例"),
+        }
+
+    if "减半" in text:
+        return {
+            "side": "sell", "intent": "reduce", "fraction": 0.5,
+            "fraction_base": "baseline", "stage": "unspecified",
+            "review_before_order": True,
+        }
+
+    m = re.search(r"(?:买入|加仓|建仓)\s*(?:至|到)\s*(\d+(?:\.\d+)?)\s*%", text)
+    if m:
+        return {
+            "side": "buy", "intent": "buy_to_target",
+            "target_weight_pct": float(m.group(1)),
+            "fraction_base": "target_portfolio_weight", "stage": "entry",
+            "review_before_order": True,
+            "note": "目标组合权重；需按最新总资产、现价和现有持仓计算差额",
+        }
+
+    return {
+        "side": "review", "intent": "review", "fraction": None,
+        "fraction_base": None, "stage": "observation",
+        "review_before_order": True,
+        "note": "观察/条件提醒，不自动换算为交易委托",
+    }
+
+
+def round_order_shares(shares, code=""):
+    """把计划股数向下取整到常见交易单位；清仓剩余数量不应使用本函数。"""
+    shares = max(0, int(shares or 0))
+    code6 = re.sub(r"^(sh|sz|bj)", "", str(code or "").lower())
+    lot = 200 if code6.startswith("688") else 100
+    return (shares // lot) * lot
+
+
+def estimate_reduce_shares(plan, current_shares, baseline_shares, code="", executed_shares=0):
+    """估算本批尚未执行的参考股数；executed_shares 必须来自实际成交流水。"""
+    current = max(0, int(current_shares or 0))
+    if current == 0:
+        return 0, "positions.json 当前记录为0股；若实际仍持有，请先录入/更正成交持仓"
+    if not plan:
+        return None, "缺少结构化动作，不自动估算股数"
+
+    if plan.get("intent") == "exit":
+        return current, f"清仓剩余 {current} 股（含不足一手的余股，按券商可卖规则一次性处理）"
+
+    if plan.get("intent") == "reduce":
+        if plan.get("fraction_base") == "remaining":
+            base = current
+        else:
+            if baseline_shares is None:
+                return None, "原计划基准股数未知（可能已手动成交但未登记）；请先核对首批前股数，不能把当前剩余股数冒充原计划基数"
+            base = int(baseline_shares)
+        raw = min(current, base * float(plan.get("fraction") or 0))
+        rounded = round_order_shares(raw, code)
+        base_note = "当前剩余" if plan.get("fraction_base") == "remaining" else f"计划基准{base}股"
+        if plan.get("fraction_high") is not None:
+            raw_hi = min(current, base * float(plan["fraction_high"]))
+            return None, (
+                f"计划区间{plan['fraction_low']:.0%}-{plan['fraction_high']:.0%}，"
+                f"按{base_note}折算约{raw:.0f}-{raw_hi:.0f}股；需人工确定比例，"
+                "再按整手和可卖数量下单，不能自动取某一端"
+            )
+        already = max(0, int(executed_shares or 0))
+        raw_remaining = max(0.0, raw - already)
+        if raw_remaining <= 0:
+            return 0, f"同一警报已登记卖出{already}股，本批计划额度已完成；不得再按原比例重复卖出"
+        rounded = round_order_shares(raw_remaining, code)
+        if rounded <= 0:
+            return 0, f"本批计划剩余约{raw_remaining:.0f}股，不足一个常规交易单位；不得为凑整而超额卖出，请人工决定"
+        executed_note = f"，扣除本警报已登记{already}股" if already else ""
+        return rounded, (
+            f"{base_note} × {float(plan['fraction']):.0%} ≈ {raw:.0f}股{executed_note}，"
+            f"本批剩余按整手向下取整约 {rounded} 股；下单前核对可卖数量和实际成交"
+        )
+
+    if plan.get("intent") == "reduce_to_target":
+        return None, plan.get("note") or "目标组合权重需按最新总资产计算，不能直接换算为持仓比例"
+    return None, "该动作不是明确的减仓比例，不自动估算股数"
 
 
 def _window_from_cond_text(text):
@@ -168,6 +351,7 @@ def parse_price_table(text):
                 continue
             ctype = classify_action(action + reason)
             cond = {"type": ctype, "value": price}
+            action_plan = parse_action_plan(action, reason)
             alerts.append({
                 "id": f"T{len(alerts) + 1}",
                 "group": "价格警报清单",
@@ -178,6 +362,7 @@ def parse_price_table(text):
                 "window": "intraday",
                 "condition": cond,
                 "action": action or reason,
+                "action_plan": action_plan,
                 "once": True,
             })
     return alerts
@@ -308,6 +493,12 @@ def _parse_single_cond(p, cond_text):
     if m:
         return {"type": "price_in_range", "min": float(m.group(1)), "max": float(m.group(2))}
 
+    # 移动止盈：相对本轮监控最高价的回撤（不是固定目标价，也不是历史最高价）
+    if ("回撤" in p and ("最高" in p or "峰值" in p or "高点" in p)) or "移动止盈" in p:
+        m = re.search(r"回撤\s*(?:超过|达到|≥|>=)?\s*(\d+(?:\.\d+)?)\s*%", p)
+        if m:
+            return {"type": "drawdown_from_high", "pct": float(m.group(1))}
+
     # 均线（"跌破5日均线"等，须在单点价格规则之前，避免"5"被当作价格）
     m = re.search(r"(跌破|站上|上穿|下穿|突破)\s*(\d+)\s*日\s*(均线|线|MA)?", p)
     if m:
@@ -346,9 +537,31 @@ def _parse_single_cond(p, cond_text):
     return None
 
 
+def _position_targets_for_parse():
+    """加载持仓名称作为动态标的别名；失败时返回空列表，不影响静态识别。"""
+    try:
+        from position_manager import load_positions
+        positions = load_positions()
+        items = []
+        for group, kind in (("stocks", "stock"), ("indices", "etf")):
+            for p in positions.get(group, []) or []:
+                name = str(p.get("name") or "")
+                code = str(p.get("code") or "")
+                if not code or code == "000000" or "现金" in name:
+                    continue
+                items.append((name, code, kind))
+                short = re.sub(r"(股份|集团|黄金|科技|实业|etf|ETF)$", "", name)
+                if len(short) >= 2 and short != name:
+                    items.append((short, code, kind))
+        return sorted(items, key=lambda x: len(x[0]), reverse=True)
+    except Exception:
+        return []
+
+
 def parse_if_then(text):
     """解析 'IF ... THEN ...' 条件句（支持 IF/AND/THEN 跨行）"""
     alerts = []
+    position_targets = _position_targets_for_parse()
     for m in re.finditer(r"(?:IF|如果)\s+(.+?)\s+THEN\s+([^\n]+)", text, re.S):
         cond_text, then_text = m.group(1).strip(), m.group(2).strip()
         then_text = re.split(r"[。；;]", then_text)[0].strip()
@@ -361,6 +574,11 @@ def parse_if_then(text):
             continue
         if not code:
             code, kind, name = find_target(then_text)
+        if not code:
+            for alias, pcode, pkind in position_targets:
+                if alias and alias in (cond_text + " " + then_text):
+                    code, kind, name = pcode, pkind, alias
+                    break
         cond = parse_cond_phrase(cond_text, cond_text)
         if not cond:
             continue
@@ -374,6 +592,7 @@ def parse_if_then(text):
             "window": _window_from_cond_text(cond_text),
             "condition": cond,
             "action": then_text,
+            "action_plan": parse_action_plan(then_text, cond_text),
             "once": True,
         })
     return alerts
@@ -392,6 +611,7 @@ condition.type 只允许以下值及参数：
 - price_in_range{min,max,price?}: 现价落在区间（price可选now/open）
 - price_above{value} / price_below{value}
 - cross_above{value} / cross_below{value}: 上穿/下穿
+- drawdown_from_high{pct}: 较本轮监控最高价回撤pct%，仅用于移动保护
 - pct_change_ge{pct} / pct_change_le{pct}: 现价相对昨收涨幅/跌幅≥pct%
 - open_pct_ge{pct} / open_pct_le{pct}: 开盘涨幅/跌幅≥pct%
 - amount_ge{amount} / amount_le{amount}: 成交额(亿)，kind=market 时指两市
@@ -490,6 +710,7 @@ def condition_to_text(cond):
         "price_below": f"{price_tag}<{_fmt(v)}",
         "cross_above": f"{price_tag}上穿 {_fmt(v)}",
         "cross_below": f"{price_tag}下穿 {_fmt(v)}",
+        "drawdown_from_high": f"较本轮监控最高价回撤≥{_fmt(cond.get('pct'))}%",
         "pct_change_ge": f"现价涨幅≥{_fmt(cond.get('pct'))}%",
         "pct_change_le": f"现价跌幅≥{_fmt(cond.get('pct'))}%",
         "pct_change_lt": f"现价涨幅<{_fmt(cond.get('pct'))}%",
@@ -532,7 +753,8 @@ def format_params_markdown(payload):
     lines.append(f"## 今日盯盘参数（{meta.get('date', '?')}）")
     if meta.get("strategy"):
         lines.append(f"策略：{meta['strategy']}")
-    lines.append(f"共 {len(alerts)} 条条件，满足时盯盘程序将弹窗提醒：")
+    lines.append(f"共 {len(alerts)} 条条件，满足时弹出【人工复核】提醒，不会自动下单；"
+                 "比例须区分原持仓/剩余仓位/目标组合权重，实际成交后再登记持仓。")
     by_group = {}
     for a in alerts:
         by_group.setdefault(a.get("group", "未分组"), []).append(a)
@@ -583,8 +805,103 @@ def _canonicalize_alerts(alerts):
     return alerts
 
 
+def validate_price_alerts(alerts, reference_prices=None):
+    """检查价格警报是否已被参考价越过，并禁用会“立即成立”的旧阈值单。
+
+    - price_above 阈值 <= 参考价：开盘后会持续满足，不是等待反弹触及；
+    - price_below 阈值 >= 参考价：同理，会立即触发；
+    - cross_above/cross_below 需要真实穿越，不在此处理。
+
+    被禁用的条件保留在 JSON 中供复盘，action 前加“需先重估”，
+    并写清参考价及日期，防止旧计划被机械执行。
+    """
+    if reference_prices is None:
+        reference_prices = {}
+    warnings = []
+    for alert in alerts:
+        if alert.get("enabled") is False:
+            continue
+        cond = alert.get("condition") or {}
+        ctype = cond.get("type")
+        if ctype not in ("price_above", "price_below"):
+            continue
+        ref = reference_prices.get(alert.get("code"))
+        if not ref:
+            continue
+        price = ref.get("price") if isinstance(ref, dict) else ref
+        try:
+            price = float(price)
+            value = float(cond.get("value"))
+        except (TypeError, ValueError):
+            continue
+        if price <= 0:
+            continue
+        crossed = ((ctype == "price_above" and value <= price) or
+                   (ctype == "price_below" and value >= price))
+        if not crossed:
+            continue
+        alert["enabled"] = False
+        alert["validation_warning"] = (
+            f"阈值{value}已被参考价{price}越过（{ref.get('date') if isinstance(ref, dict) else '日期未知'}）；"
+            "该方向条件会立即成立，已停用，需按当前价格结构重新评估，不得机械执行原动作"
+        )
+        original_action = str(alert.get("action") or "")
+        if not original_action.startswith("需先重估"):
+            alert["action"] = f"需先重估：{original_action}"
+        warnings.append(f"{alert.get('name')} {value} vs 参考价{price}")
+    return warnings
+
+
+def load_reference_prices(positions=None, alerts=None):
+    """获取持仓及警报涉及标的的最近收盘价，用于越界检查。
+
+    只读取警报中出现的候选股，避免为无关 KOL 标的批量抓K线；
+    单个标的失败只跳过自身，不阻塞盯盘参数生成。
+    """
+    refs = {}
+    try:
+        from position_manager import load_positions
+        from momentum_analyzer import get_stock_kline, get_index_kline
+        from market_symbols import normalize
+
+        positions = positions or load_positions()
+        instruments = {}
+        for kind, p in [("stock", p) for p in positions.get("stocks", [])]:
+            code = p.get("code")
+            if code:
+                instruments[code] = kind
+        for p in positions.get("indices", []):
+            code = p.get("code")
+            if code:
+                instruments[code] = "etf"
+        for alert in alerts or []:
+            code = alert.get("code")
+            if code:
+                instruments.setdefault(code, alert.get("kind") or "stock")
+
+        for code, kind in instruments.items():
+            code = normalize(code, kind if kind in ("stock", "etf", "index") else None) or code
+            if not code or str(code) == "000000" or "现金" in str(code):
+                continue
+            try:
+                df = get_stock_kline(code, days=10) if kind == "stock" else get_index_kline(code, days=10)
+                if df is None or df.empty:
+                    continue
+                last = df.iloc[-1]
+                refs[code] = {
+                    "price": float(last["收盘"]),
+                    "date": str(last["日期"])[:10] if "日期" in df.columns else None,
+                }
+            except Exception as e:
+                print(f"[参数] {code} 参考价获取失败，跳过校验: {e}")
+    except Exception as e:
+        print(f"[参数] 参考价校验跳过（不影响参数生成）: {e}")
+    return refs
+
+
 def generate_monitor_params(advice_text, date, archive_folder=None, use_llm=False,
-                            out_path=None, meta_extra=None):
+                            out_path=None, meta_extra=None, reference_prices=None,
+                            validate_prices=True):
     """从综合投资建议生成盯盘参数 JSON
 
     Args:
@@ -616,6 +933,14 @@ def generate_monitor_params(advice_text, date, archive_folder=None, use_llm=Fals
     # 落盘前统一 code 为规范代码（sh/sz 前缀），监控端不再各自判断沪深归属
     alerts = _canonicalize_alerts(alerts)
 
+    validation_warnings = []
+    if validate_prices:
+        if reference_prices is None:
+            reference_prices = load_reference_prices(alerts=alerts)
+        validation_warnings = validate_price_alerts(alerts, reference_prices)
+        for warning in validation_warnings:
+            print(f"[参数][需重估] {warning}")
+
     meta = {
         "date": date,
         "generated_from": f"综合投资建议_{date}.txt",
@@ -623,6 +948,12 @@ def generate_monitor_params(advice_text, date, archive_folder=None, use_llm=Fals
         "strategy": "",
         "yesterday_amount_yi": None,
         "position_limit_pct": None,
+        "price_validation": {
+            "enabled": validate_prices,
+            "reference_prices": reference_prices or {},
+            "warnings": validation_warnings,
+            "rule": "price_above阈值<=参考价或price_below阈值>=参考价时，原条件已越过并停用",
+        },
     }
     if meta_extra:
         meta.update(meta_extra)
